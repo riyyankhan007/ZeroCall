@@ -11,8 +11,13 @@
 //!    or wrong hit, and stats account for every decision.
 
 use std::sync::Arc;
-use zerocall_core::dsl::{Rule, Segment, candidate_digest};
+use zerocall_core::ExplainReason;
+use zerocall_core::dsl::{
+    Rule, Segment, candidate_digest, rule_id, sha256_hex, train_input_hash,
+    validate_train_input_hashes,
+};
 use zerocall_core::types::*;
+use zerocall_core::vm::execute as vm_execute;
 use zerocall_core::vm::execute_rules;
 use zerocall_core::{Engine, Limits, Policy};
 
@@ -681,16 +686,18 @@ fn scope_and_schema_validation_adversarial() {
 // ---------- conflicting rules abstain (end-to-end) ----------
 #[test]
 fn conflicting_rules_abstain_end_to_end() {
-    // Two layouts in ONE candidate that both match "K foo -5\n" with
-    // different outputs: layout1 captures b=-5; layout2 has literal " -"
-    // and captures b=5. The engine must abstain, never pick one.
+    // Learned candidate with two layouts that conflict on negative inputs:
+    // layout1 captures b=-5, layout2 has literal " -" and captures b=5.
+    // Layout2 can never uniquely accept, so under the per-rule 299 floor
+    // this candidate can never be approved (aggregate evidence in
+    // layout1 does not promote layout2).
     let e = Engine::new(Policy::default()).unwrap();
     let sch = Schema::new(vec![
         ("a".into(), FieldType::String),
         ("b".into(), FieldType::Int),
     ])
     .unwrap();
-    e.register_task(scope(), sch).unwrap();
+    e.register_task(scope(), sch.clone()).unwrap();
     let mk = |input: &str, a: &str, b: i64| Example {
         input: input.into(),
         output: [
@@ -713,7 +720,6 @@ fn conflicting_rules_abstain_end_to_end() {
     let c = e.fit(&scope(), &train).unwrap();
     assert_eq!(c.rules.len(), 2, "both layouts synthesized: {c:?}");
     assert_eq!(c.support, 6);
-    // Holdout uses only unambiguous positive inputs (layout1 only).
     let hold: Vec<Example> = (0..299)
         .map(|i| {
             mk(
@@ -725,29 +731,95 @@ fn conflicting_rules_abstain_end_to_end() {
         .collect();
     let r = e.evaluate(&scope(), &c.id, &hold).unwrap();
     assert_eq!(r.accepted_correct, 299);
-    e.approve(&scope(), &c.id, &r.id).unwrap();
-    e.set_mode(&scope(), Mode::Serve).unwrap();
+    assert_eq!(
+        r.per_rule_accepted_correct
+            .values()
+            .filter(|n| **n == 299)
+            .count(),
+        1
+    );
+    assert_eq!(
+        r.per_rule_accepted_correct
+            .values()
+            .filter(|n| **n == 0)
+            .count(),
+        1
+    );
+    assert!(!r.meets_default_policy, "per-rule floor must not aggregate");
+    assert!(e.approve(&scope(), &c.id, &r.id).is_err());
+
+    // Imported candidate whose rules each have a unique region AND a
+    // conflict region (capture-width trick): rule1 a<=3 bytes, rule2
+    // literal " -". Each rule gathers its own 299, then serving abstains
+    // exactly where they conflict.
+    let rule1 = canonical_rule(vec![
+        lit("K "),
+        cap_mb("a", FieldType::String, 3),
+        lit(" "),
+        cap("b", FieldType::Int),
+        lit("\n"),
+    ]);
+    let rule2 = canonical_rule(vec![
+        lit("K "),
+        cap("a", FieldType::String),
+        lit(" -"),
+        cap("b", FieldType::Int),
+        lit("\n"),
+    ]);
+    let e2 = Engine::new(Policy::default()).unwrap();
+    e2.register_task(scope(), sch.clone()).unwrap();
+    let art = artifact_with_valid_digest(&scope(), &sch, &[rule1, rule2]);
+    let imported = e2.import_artifact(&scope(), &art).unwrap();
+    let mut hold2: Vec<Example> = (0..299)
+        .map(|i| {
+            mk(
+                &format!("K {i:03} {}\n", 1000 + i),
+                &format!("{i:03}"),
+                1000 + i as i64,
+            )
+        })
+        .collect();
+    hold2.extend((0..299).map(|i| {
+        mk(
+            &format!("K long{i} -{}\n", 2000 + i),
+            &format!("long{i}"),
+            2000 + i as i64,
+        )
+    }));
+    let r2 = e2.evaluate(&scope(), &imported.id, &hold2).unwrap();
+    assert_eq!(r2.accepted_correct, 598);
+    assert!(r2.per_rule_accepted_correct.values().all(|n| *n == 299));
+    assert!(r2.meets_default_policy);
+    e2.approve(&scope(), &imported.id, &r2.id).unwrap();
+    e2.set_mode(&scope(), Mode::Serve).unwrap();
     // Ambiguous inputs abstain with the conflict reason, for any values.
     let mut rng = Rng::new(42);
     for _ in 0..200 {
-        let id: String = (0..5)
+        let id: String = (0..3)
             .map(|_| (b'a' + rng.below(26) as u8) as char)
             .collect();
         let amt = 1 + rng.below(9) as i64;
-        let d = e.decide(&scope(), &format!("K {id} -{amt}\n"));
+        let d = e2.decide(&scope(), &format!("K {id} -{amt}\n"));
         assert_eq!(miss_reason(&d), "conflicting_rules", "id={id} amt={amt}");
-        // The unambiguous positive twin hits exactly.
-        match e.decide(&scope(), &format!("K {id} {amt}\n")) {
+        // Unique-region twins hit exactly.
+        match e2.decide(&scope(), &format!("K {id} {amt}\n")) {
             Decision::Hit { value, .. } => {
                 assert_eq!(value["a"], Value::String(id.clone()));
                 assert_eq!(value["b"], Value::Int(amt));
             }
             d => panic!("expected hit, got {d:?}"),
         }
+        match e2.decide(&scope(), &format!("K long{id} -{amt}\n")) {
+            Decision::Hit { value, .. } => {
+                assert_eq!(value["a"], Value::String(format!("long{id}")));
+                assert_eq!(value["b"], Value::Int(amt));
+            }
+            d => panic!("expected hit, got {d:?}"),
+        }
     }
-    let st = e.stats(&scope()).unwrap();
+    let st = e2.stats(&scope()).unwrap();
     assert_eq!(st.conflicts, 200);
-    assert_eq!(st.hits, 200);
+    assert_eq!(st.hits, 400);
     assert_eq!(st.misses, 200);
 }
 
@@ -1119,10 +1191,20 @@ fn rule_json(r: &Rule) -> String {
         segs.join(",")
     )
 }
+/// Canonical fake provenance (hashes of inputs nobody evaluates against).
+fn fake_hashes() -> Vec<String> {
+    let mut h: Vec<String> = (0..3)
+        .map(|i| sha256_hex(format!("fake-train-{i}").as_bytes()))
+        .collect();
+    h.sort();
+    h
+}
 /// Hand-build an artifact with a CORRECT digest for arbitrary scope/schema/
-/// rules — i.e. the strongest attacker who knows the (unkeyed) digest scheme.
-fn artifact_with_valid_digest(s: &Scope, sch: &Schema, rules: &[Rule]) -> String {
-    let digest = candidate_digest(s, sch, rules);
+/// rules/hashes — i.e. the strongest attacker who knows the (unkeyed)
+/// digest scheme. Fabricated provenance is indistinguishable from genuine
+/// (unkeyed digest); fresh gold evidence remains the gate.
+fn artifact_with_hashes(s: &Scope, sch: &Schema, rules: &[Rule], hashes: &[String]) -> String {
+    let digest = candidate_digest(s, sch, rules, hashes);
     let fields: Vec<String> = sch
         .fields
         .iter()
@@ -1138,10 +1220,11 @@ fn artifact_with_valid_digest(s: &Scope, sch: &Schema, rules: &[Rule]) -> String
         })
         .collect();
     format!(
-        "{{\"artifact_version\":1,\"grammar_version\":1,\
+        "{{\"artifact_version\":2,\"grammar_version\":1,\
          \"scope\":{{\"namespace\":\"{}\",\"name\":\"{}\",\"version\":\"{}\",\
          \"schema_version\":\"{}\",\"policy_revision\":\"{}\"}},\
-         \"schema\":{{\"fields\":[{}]}},\"rules\":[{}],\"digest\":\"{}\"}}",
+         \"schema\":{{\"fields\":[{}]}},\"rules\":[{}],\
+         \"train_input_hashes\":[{}],\"digest\":\"{}\"}}",
         s.namespace,
         s.name,
         s.version,
@@ -1149,8 +1232,16 @@ fn artifact_with_valid_digest(s: &Scope, sch: &Schema, rules: &[Rule]) -> String
         s.policy_revision,
         fields.join(","),
         rules.iter().map(rule_json).collect::<Vec<_>>().join(","),
+        hashes
+            .iter()
+            .map(|h| format!("\"{h}\""))
+            .collect::<Vec<_>>()
+            .join(","),
         digest
     )
+}
+fn artifact_with_valid_digest(s: &Scope, sch: &Schema, rules: &[Rule]) -> String {
+    artifact_with_hashes(s, sch, rules, &fake_hashes())
 }
 fn lit(text: &str) -> Segment {
     Segment::Literal { text: text.into() }
@@ -1162,19 +1253,29 @@ fn cap(field: &str, ty: FieldType) -> Segment {
         max_bytes: 4096,
     }
 }
+fn cap_mb(field: &str, ty: FieldType, max_bytes: usize) -> Segment {
+    Segment::Capture {
+        field: field.into(),
+        ty,
+        max_bytes,
+    }
+}
+fn canonical_rule(segments: Vec<Segment>) -> Rule {
+    Rule {
+        id: rule_id(&segments),
+        grammar_version: 1,
+        segments,
+    }
+}
 fn evil_rule() -> Rule {
     // Captures the same fields from a completely different format.
-    Rule {
-        id: "rule-evil".into(),
-        grammar_version: 1,
-        segments: vec![
-            lit("X "),
-            cap("invoice_id", FieldType::String),
-            lit(" "),
-            cap("amount_paise", FieldType::Int),
-            lit("\n"),
-        ],
-    }
+    canonical_rule(vec![
+        lit("X "),
+        cap("invoice_id", FieldType::String),
+        lit(" "),
+        cap("amount_paise", FieldType::Int),
+        lit("\n"),
+    ])
 }
 
 #[test]
@@ -1210,9 +1311,9 @@ fn tampered_import_table() {
         artifact.replace("\"max_bytes\":4096", "\"max_bytes\":4095"),
         artifact.replace("\"max_bytes\":4096", "\"max_bytes\":999999"),
         artifact.replace("\"grammar_version\":1", "\"grammar_version\":99"),
-        artifact.replace("\"artifact_version\":1", "\"artifact_version\":2"),
-        artifact.replace("\"artifact_version\":1", "\"artifact_version\":\"1\""),
-        artifact.replace("\"artifact_version\":1,", ""),
+        artifact.replace("\"artifact_version\":2", "\"artifact_version\":3"),
+        artifact.replace("\"artifact_version\":2", "\"artifact_version\":\"2\""),
+        artifact.replace("\"artifact_version\":2,", ""),
         artifact.replace("\"version\":\"1\"", "\"version\":\"2\""),
         artifact.replace("\"namespace\":\"billing\"", "\"namespace\":\"other\""),
         flip_digest,
@@ -1393,6 +1494,15 @@ fn recomputed_digest_invalid_rules_rejected() {
         segments: vec![],
         ..base.clone()
     });
+    // Canonical ids for the mutated segments, so each variant is rejected
+    // for its own defect, not for a stale rule id.
+    let variants: Vec<Rule> = variants
+        .into_iter()
+        .map(|mut v| {
+            v.id = rule_id(&v.segments);
+            v
+        })
+        .collect();
     for v in &variants {
         let art = artifact_with_valid_digest(&scope(), &schema(), std::slice::from_ref(v));
         assert!(
@@ -1414,25 +1524,25 @@ fn recomputed_digest_invalid_rules_rejected() {
     .unwrap();
     let mut r = evil_rule();
     r.segments[3] = cap("amount", FieldType::Int);
+    r.id = rule_id(&r.segments);
     let art = artifact_with_valid_digest(&scope(), &other_schema, &[r]);
     assert!(e.import_artifact(&scope(), &art).is_err());
     // Rule-count limits: 65 rules rejected at import even with valid digest;
     // 17 rules import as a candidate but can never gather evidence
     // (rule-attempt budget abstains every evaluation) nor be approved.
-    let r65: Vec<Rule> = (0..65)
-        .map(|i| Rule {
-            id: format!("rule-{i}"),
-            ..evil_rule()
-        })
-        .collect();
+    let distinct_rule = |i: usize| {
+        canonical_rule(vec![
+            lit(&format!("X{i} ")),
+            cap("invoice_id", FieldType::String),
+            lit(" "),
+            cap("amount_paise", FieldType::Int),
+            lit("\n"),
+        ])
+    };
+    let r65: Vec<Rule> = (0..65).map(distinct_rule).collect();
     let art = artifact_with_valid_digest(&scope(), &schema(), &r65);
     assert!(e.import_artifact(&scope(), &art).is_err());
-    let r17: Vec<Rule> = (0..17)
-        .map(|i| Rule {
-            id: format!("rule-{i}"),
-            ..evil_rule()
-        })
-        .collect();
+    let r17: Vec<Rule> = (0..17).map(distinct_rule).collect();
     let art = artifact_with_valid_digest(&scope(), &schema(), &r17);
     let imported = e.import_artifact(&scope(), &art).unwrap();
     let evil_hold: Vec<Example> = (0..299)
@@ -1967,12 +2077,22 @@ fn concurrent_mixed_operations_no_panic_exact_hits() {
         let (e, hold, train_set, cand) = (e.clone(), hold.clone(), train_set.clone(), cand.clone());
         handles.push(std::thread::spawn(move || {
             for _ in 0..10 {
-                let c = e.fit(&scope(), &train_set).unwrap();
+                // Simultaneous fits for one task are rejected, not queued:
+                // retry until this thread wins the gate.
+                let c = loop {
+                    match e.fit(&scope(), &train_set) {
+                        Ok(c) => break c,
+                        Err(zerocall_core::types::Error::Limit(_)) => {
+                            std::thread::yield_now();
+                        }
+                        Err(e) => panic!("unexpected fit error: {e}"),
+                    }
+                };
                 assert_eq!(c.id, cand, "concurrent refit identity drift");
                 let r = e.evaluate(&scope(), &c.id, &hold).unwrap();
                 assert_eq!(r.accepted_correct, 299);
                 let art = e.export_candidate(&scope(), &c.id).unwrap();
-                assert!(art.contains("\"artifact_version\":1"));
+                assert!(art.contains("\"artifact_version\":2"));
                 let _ = e.stats(&scope()).unwrap();
                 let _ = e.mode(&scope()).unwrap();
             }
@@ -2008,9 +2128,10 @@ fn concurrent_mixed_operations_no_panic_exact_hits() {
 
 #[test]
 fn concurrent_approve_race_single_winner_state_consistent() {
-    // Two threads approve two different candidates for the same task.
-    // Either may win last, but serving must be exactly one whole layout
-    // (never a torn mix), with a generation in {1, 2}.
+    // Two threads approve two different candidates evaluated at the same
+    // generation. Generation binding means exactly one wins; the loser's
+    // evidence is stale and it must re-evaluate before approving.
+    // Serving is always exactly one whole layout, never a torn mix.
     let e = Arc::new(fresh_engine());
     let c1 = e.fit(&scope(), &train()).unwrap();
     let r1 = e.evaluate(&scope(), &c1.id, &holdout(299)).unwrap();
@@ -2039,16 +2160,25 @@ fn concurrent_approve_race_single_winner_state_consistent() {
     let (id1, rep1, id2, rep2) = (c1.id.clone(), r1.id.clone(), c2.id.clone(), r2.id.clone());
     let h1 = std::thread::spawn(move || e1.approve(&scope(), &id1, &rep1));
     let h2 = std::thread::spawn(move || e2.approve(&scope(), &id2, &rep2));
-    let g1 = h1.join().unwrap().unwrap();
-    let g2 = h2.join().unwrap().unwrap();
-    assert_eq!(
-        [g1.min(g2), g1.max(g2)],
-        [1, 2],
-        "generations must be 1 and 2"
-    );
+    let g1 = h1.join().unwrap();
+    let g2 = h2.join().unwrap();
+    assert_ne!(g1.is_ok(), g2.is_ok(), "exactly one winner: {g1:?} {g2:?}");
+    let winner_gen = g1.as_ref().or(g2.as_ref()).unwrap();
+    assert_eq!(*winner_gen, 1);
+    // Exactly one layout serves at generation 1, with exact values.
     let d_inv = e.decide(&scope(), &fmt_input("INV-5", 5));
     let d_oth = e.decide(&scope(), "Other: INV-5\nAmount paise: 5\n");
-    // Exactly one layout serves, at generation 2, with exact values.
+    assert_ne!(d_inv.is_hit(), d_oth.is_hit(), "{d_inv:?} vs {d_oth:?}");
+    // Loser re-evaluates at generation 1 and approves as generation 2.
+    let (loser_id, loser_hold) = if g1.is_ok() {
+        (c2.id.clone(), hold2.clone())
+    } else {
+        (c1.id.clone(), holdout(299))
+    };
+    let r_loser = e.evaluate(&scope(), &loser_id, &loser_hold).unwrap();
+    assert_eq!(e.approve(&scope(), &loser_id, &r_loser.id).unwrap(), 2);
+    let d_inv = e.decide(&scope(), &fmt_input("INV-5", 5));
+    let d_oth = e.decide(&scope(), "Other: INV-5\nAmount paise: 5\n");
     assert_ne!(d_inv.is_hit(), d_oth.is_hit(), "{d_inv:?} vs {d_oth:?}");
     let winner = if d_inv.is_hit() { d_inv } else { d_oth };
     match winner {
@@ -2067,4 +2197,911 @@ fn concurrent_approve_race_single_winner_state_consistent() {
         e.decide(&scope(), "Other: INV-5\nAmount paise: 5\n")
             .is_hit()
     );
+}
+
+// ---------- train-hash provenance / imported leakage (E/L/P gaps) ----------
+fn artifact_hashes(artifact: &str) -> Vec<String> {
+    let marker = "\"train_input_hashes\":[";
+    let i = artifact.find(marker).unwrap() + marker.len();
+    let j = artifact[i..].find(']').unwrap() + i;
+    artifact[i..j]
+        .split(',')
+        .map(|h| h.trim_matches('"').to_string())
+        .collect()
+}
+fn replace_hash_array(artifact: &str, hashes: &[String]) -> String {
+    let marker = "\"train_input_hashes\":[";
+    let i = artifact.find(marker).unwrap() + marker.len();
+    let j = artifact[i..].find(']').unwrap() + i;
+    let inner = hashes
+        .iter()
+        .map(|h| format!("\"{h}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{}{}{}", &artifact[..i], inner, &artifact[j..])
+}
+
+#[test]
+fn imported_candidate_rejects_leaked_holdout_and_serves_after_fresh_gold() {
+    let (e, cand) = approved_engine();
+    let artifact = e.export_candidate(&scope(), &cand).unwrap();
+    // Hashes only: no raw training input or value appears in the artifact.
+    assert!(artifact.contains("\"artifact_version\":2"));
+    for raw in [
+        "INV-1001", "INV-1002", "INV-1003", "45000", "66000", "12000",
+    ] {
+        assert!(!artifact.contains(raw), "raw train data leaked: {raw}");
+    }
+    let hashes = artifact_hashes(&artifact);
+    assert_eq!(hashes.len(), 3);
+    assert!(validate_train_input_hashes(&hashes).is_ok());
+    let mut sorted = hashes.clone();
+    sorted.sort();
+    assert_eq!(hashes, sorted, "hashes must be sorted unique");
+    // The exported hashes are exactly the scope-bound train hashes.
+    let expected: Vec<String> = {
+        let mut v: Vec<String> = train()
+            .iter()
+            .map(|ex| train_input_hash(&scope(), &ex.input))
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(hashes, expected);
+
+    // Fresh engine: import is inactive, leaked holdout is rejected exactly
+    // as on the fitting engine, fresh gold approves and serves.
+    let target = fresh_engine();
+    let imported = target.import_artifact(&scope(), &artifact).unwrap();
+    assert_eq!(imported.id, cand);
+    assert_eq!(imported.train_input_hashes, hashes);
+    target.set_mode(&scope(), Mode::Serve).unwrap();
+    assert!(!target.decide(&scope(), &fmt_input("INV-1", 1)).is_hit());
+    let mut leaked = holdout(298);
+    leaked.push(train()[0].clone());
+    assert!(
+        target.evaluate(&scope(), &imported.id, &leaked).is_err(),
+        "imported candidate must reject holdout overlapping train"
+    );
+    // Even a holdout made only of training inputs is rejected, not scored.
+    assert!(target.evaluate(&scope(), &imported.id, &train()).is_err());
+    let r = target
+        .evaluate(&scope(), &imported.id, &holdout(299))
+        .unwrap();
+    assert!(r.meets_default_policy);
+    target.approve(&scope(), &imported.id, &r.id).unwrap();
+    assert_hit_exact(&target, &scope(), "INV-4242", 31337);
+}
+
+#[test]
+fn non_supporting_training_input_is_also_leakage() {
+    // A fourth example in a different layout does not support the rule,
+    // but the learner saw it: it is part of provenance and a holdout
+    // containing it is leaked, locally and after import.
+    let e = fresh_engine();
+    let mut examples = train();
+    examples.push(Example {
+        input: "Other: INV-7777\nAmount paise: 1\n".into(),
+        output: out("INV-7777", 1),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    });
+    let c = e.fit(&scope(), &examples).unwrap();
+    assert_eq!(c.support, 3);
+    assert_eq!(c.train_input_hashes.len(), 4);
+    let mut leaked = holdout(298);
+    leaked.push(examples[3].clone());
+    assert!(e.evaluate(&scope(), &c.id, &leaked).is_err());
+    let artifact = e.export_candidate(&scope(), &c.id).unwrap();
+    assert_eq!(artifact_hashes(&artifact).len(), 4);
+    let target = fresh_engine();
+    let imported = target.import_artifact(&scope(), &artifact).unwrap();
+    assert!(target.evaluate(&scope(), &imported.id, &leaked).is_err());
+    assert!(
+        target
+            .evaluate(&scope(), &imported.id, &holdout(299))
+            .is_ok()
+    );
+}
+
+#[test]
+fn artifact_v1_and_hash_tampering_fail_closed() {
+    let (e, cand) = approved_engine();
+    let artifact = e.export_candidate(&scope(), &cand).unwrap();
+    let hashes = artifact_hashes(&artifact);
+    let target = fresh_engine();
+    let mut flipped = hashes.clone();
+    flipped[0] = format!(
+        "{}{}",
+        if flipped[0].starts_with('a') {
+            "b"
+        } else {
+            "a"
+        },
+        &flipped[0][1..]
+    );
+    flipped.sort();
+    let mut extra = hashes.clone();
+    extra.push(sha256_hex(b"extra-train"));
+    extra.sort();
+    let mut unsorted = hashes.clone();
+    unsorted.swap(0, 2);
+    let tampers: Vec<String> = vec![
+        // v1: no provenance field at all, and v1 label with hashes present.
+        artifact
+            .replace("\"artifact_version\":2", "\"artifact_version\":1")
+            .replace(
+                &format!(
+                    ",\"train_input_hashes\":[{}]",
+                    hashes
+                        .iter()
+                        .map(|h| format!("\"{h}\""))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                "",
+            ),
+        artifact.replace("\"artifact_version\":2", "\"artifact_version\":1"),
+        // Removing / shrinking / altering the hash set (digest covers it).
+        replace_hash_array(&artifact, &[]),
+        replace_hash_array(&artifact, &hashes[..2]),
+        replace_hash_array(&artifact, &hashes[1..]),
+        replace_hash_array(&artifact, &flipped),
+        replace_hash_array(&artifact, &extra),
+        replace_hash_array(&artifact, &unsorted),
+        replace_hash_array(
+            &artifact,
+            &[hashes[0].clone(), hashes[0].clone(), hashes[1].clone()],
+        ),
+        replace_hash_array(
+            &artifact,
+            &[
+                hashes[0].to_uppercase(),
+                hashes[1].clone(),
+                hashes[2].clone(),
+            ],
+        ),
+        replace_hash_array(
+            &artifact,
+            &[
+                hashes[0][..63].to_string(),
+                hashes[1].clone(),
+                hashes[2].clone(),
+            ],
+        ),
+        replace_hash_array(
+            &artifact,
+            &[
+                format!("{}g", &hashes[0][..63]),
+                hashes[1].clone(),
+                hashes[2].clone(),
+            ],
+        ),
+        artifact.replace("\"train_input_hashes\":[", "\"train_input_hashes\":[123,"),
+    ];
+    for t in &tampers {
+        assert_ne!(t, &artifact, "tamper must change the artifact");
+        assert!(
+            target.import_artifact(&scope(), t).is_err(),
+            "tampered provenance accepted: {:.120}",
+            t
+        );
+    }
+    // Nothing was stored by the failed imports.
+    assert_eq!(target.stats(&scope()).unwrap().candidates, 0);
+    // Even with a recomputed digest, a stripped (<3) hash set is rejected:
+    // a genuine candidate always has >=3 distinct training inputs.
+    let c = e.fit(&scope(), &train()).unwrap();
+    for stripped in [&[][..], &hashes[..1], &hashes[..2]] {
+        let art = artifact_with_hashes(&scope(), &schema(), &c.rules, stripped);
+        assert!(
+            target.import_artifact(&scope(), &art).is_err(),
+            "stripped provenance with recomputed digest accepted"
+        );
+    }
+    assert_eq!(target.stats(&scope()).unwrap().candidates, 0);
+}
+
+#[test]
+fn strict_artifact_shape_duplicate_keys_unknown_fields_deep_nesting() {
+    let (e, cand) = approved_engine();
+    let artifact = e.export_candidate(&scope(), &cand).unwrap();
+    let target = fresh_engine();
+    let tampers: Vec<String> = vec![
+        // Duplicate keys (plain and unicode-escaped) at top level.
+        artifact.replace(
+            "\"artifact_version\":2",
+            "\"artifact_version\":2,\"artifact_version\":2",
+        ),
+        artifact.replace(
+            "\"artifact_version\":2",
+            "\"artifact_version\":2,\"artifact_versio\\u006e\":2",
+        ),
+        // Unknown fields at every level.
+        artifact.replace("\"digest\":", "\"extra\":1,\"digest\":"),
+        artifact.replace(
+            "\"namespace\":\"billing\"",
+            "\"namespace\":\"billing\",\"extra\":1",
+        ),
+        artifact.replace("\"fields\":[", "\"extra\":1,\"fields\":["),
+        artifact.replace(
+            "\"name\":\"invoice_id\"",
+            "\"name\":\"invoice_id\",\"extra\":1",
+        ),
+        artifact.replace(
+            "\"grammar_version\":1,\"id\"",
+            "\"grammar_version\":1,\"extra\":1,\"id\"",
+        ),
+        artifact.replace("\"op\":\"literal\"", "\"op\":\"literal\",\"extra\":1"),
+        artifact.replace("\"op\":\"capture\"", "\"op\":\"capture\",\"extra\":1"),
+        // Missing scope field must not silently default.
+        artifact.replace("\"schema_version\":\"1\",", ""),
+        artifact.replace(",\"policy_revision\":\"1\"", ""),
+        // Pathological nesting is rejected, not a stack overflow.
+        "[".repeat(10_000),
+        format!("{{\"a\":{}}}", "[".repeat(500)),
+    ];
+    for t in &tampers {
+        assert_ne!(t, &artifact, "tamper must change the artifact");
+        assert!(
+            target.import_artifact(&scope(), t).is_err(),
+            "non-strict artifact accepted: {:.120}",
+            t
+        );
+    }
+    assert_eq!(target.stats(&scope()).unwrap().candidates, 0);
+}
+
+#[test]
+fn provenance_separates_candidates_with_same_rules() {
+    let e = fresh_engine();
+    let c1 = e.fit(&scope(), &train()).unwrap();
+    // Same layout, different training inputs: different candidate identity.
+    let train2 = vec![
+        ex("INV-2001", 11000),
+        ex("INV-2002", 22000),
+        ex("INV-2003", 33000),
+    ];
+    let c2 = e.fit(&scope(), &train2).unwrap();
+    assert_eq!(c1.rules, c2.rules);
+    assert_ne!(c1.id, c2.id);
+    assert_ne!(c1.digest, c2.digest);
+    // Each candidate rejects its own training inputs; the other's are
+    // ordinary unseen inputs for it.
+    let mut h = holdout(298);
+    h.push(train2[0].clone());
+    assert!(e.evaluate(&scope(), &c2.id, &h).is_err());
+    assert!(e.evaluate(&scope(), &c1.id, &h).is_ok());
+    // Import-then-fit of the same provenance keeps identity and leakage
+    // protection (fit does not erase or reset provenance).
+    let artifact = e.export_candidate(&scope(), &c1.id).unwrap();
+    let target = fresh_engine();
+    let imported = target.import_artifact(&scope(), &artifact).unwrap();
+    let refit = target.fit(&scope(), &train()).unwrap();
+    assert_eq!(refit.id, imported.id);
+    let mut leaked = holdout(298);
+    leaked.push(train()[1].clone());
+    assert!(target.evaluate(&scope(), &imported.id, &leaked).is_err());
+    // A fabricated hash set that happens to contain a known input's hash
+    // blocks that input: the mechanism is hash-based, not raw-based.
+    let mut fab: Vec<String> = vec![
+        train_input_hash(&scope(), &train()[0].input),
+        sha256_hex(b"fab-1"),
+        sha256_hex(b"fab-2"),
+    ];
+    fab.sort();
+    let art = artifact_with_hashes(&scope(), &schema(), &c1.rules, &fab);
+    let target2 = fresh_engine();
+    let imp2 = target2.import_artifact(&scope(), &art).unwrap();
+    let mut leaked0 = holdout(298);
+    leaked0.push(train()[0].clone());
+    assert!(target2.evaluate(&scope(), &imp2.id, &leaked0).is_err());
+}
+
+#[test]
+fn id_widths_canonical_rule_id_and_hash_bounds() {
+    let e = fresh_engine();
+    let c = e.fit(&scope(), &train()).unwrap();
+    assert_eq!(c.id.len(), "cand-".len() + 32, "128-bit candidate id");
+    assert_eq!(c.digest.len(), 64);
+    assert!(c.rules.iter().all(|r| r.id.len() == "rule-".len() + 32));
+    assert!(c.rules.iter().all(|r| r.id == rule_id(&r.segments)));
+    let r = e.evaluate(&scope(), &c.id, &holdout(299)).unwrap();
+    assert_eq!(r.id.len(), "rep-".len() + 32, "128-bit report id");
+    // Non-canonical (producer-chosen) rule id is rejected at import even
+    // with a recomputed digest.
+    let mut bad = evil_rule();
+    bad.id = "rule-evil".into();
+    let art = artifact_with_valid_digest(&scope(), &schema(), &[bad]);
+    assert!(fresh_engine().import_artifact(&scope(), &art).is_err());
+    // Hash-set bounds.
+    assert!(validate_train_input_hashes(&[]).is_err());
+    assert!(validate_train_input_hashes(&fake_hashes()[..2]).is_err());
+    let max_hashes: Vec<String> = (0..100_000u32).map(|i| format!("{i:064x}")).collect();
+    assert!(validate_train_input_hashes(&max_hashes).is_ok());
+    let mut over = max_hashes.clone();
+    over.push(format!("{:064x}", 100_000u32));
+    assert!(validate_train_input_hashes(&over).is_err());
+}
+
+#[test]
+fn large_train_provenance_roundtrip() {
+    let p = Policy {
+        limits: Limits {
+            max_retained_examples: 1000,
+            ..Limits::default()
+        },
+        ..Policy::default()
+    };
+    let e = Engine::new(p).unwrap();
+    e.register_task(scope(), schema()).unwrap();
+    let big_train: Vec<Example> = (0..600)
+        .map(|i| ex(&format!("INV-{i}"), 5000 + i as i64))
+        .collect();
+    let c = e.fit(&scope(), &big_train).unwrap();
+    assert_eq!(c.support, 600);
+    assert_eq!(c.train_input_hashes.len(), 600);
+    let artifact = e.export_candidate(&scope(), &c.id).unwrap();
+    assert_eq!(artifact_hashes(&artifact).len(), 600);
+    let target = fresh_engine();
+    let imported = target.import_artifact(&scope(), &artifact).unwrap();
+    let mut leaked = holdout(298);
+    leaked.push(big_train[599].clone());
+    assert!(target.evaluate(&scope(), &imported.id, &leaked).is_err());
+    let r = target
+        .evaluate(&scope(), &imported.id, &holdout(299))
+        .unwrap();
+    target.approve(&scope(), &imported.id, &r.id).unwrap();
+    target.set_mode(&scope(), Mode::Serve).unwrap();
+    assert_hit_exact(&target, &scope(), "INV-4242", 1);
+}
+
+#[test]
+fn direct_evaluate_unknown_provenance_fails_closed() {
+    let e = fresh_engine();
+    let c = e.fit(&scope(), &train()).unwrap();
+    // Fabricated candidates with missing/altered provenance or identity
+    // cannot gather evidence through the direct evaluation API either.
+    let mut no_hashes = c.clone();
+    no_hashes.train_input_hashes = Vec::new();
+    assert!(
+        zerocall_core::evaluation::evaluate(&no_hashes, &holdout(299), &Limits::default(), 299, 1)
+            .is_err()
+    );
+    let mut swapped = c.clone();
+    swapped.train_input_hashes = fake_hashes();
+    assert!(
+        zerocall_core::evaluation::evaluate(&swapped, &holdout(299), &Limits::default(), 299, 1)
+            .is_err()
+    );
+    let mut bad_id = c.clone();
+    bad_id.id = "cand-forged".into();
+    assert!(
+        zerocall_core::evaluation::evaluate(&bad_id, &holdout(299), &Limits::default(), 299, 1)
+            .is_err()
+    );
+}
+
+// ---------- constitution limits / promotion binding (E/L/P gaps) ----------
+#[test]
+fn limits_table_defaults_match_constitution() {
+    let l = Limits::default();
+    assert_eq!(l.max_input_bytes, 64 * 1024);
+    assert_eq!(l.max_fields, 16);
+    assert_eq!(l.max_rules_per_task, 64);
+    assert_eq!(l.max_tasks, 128);
+    assert_eq!(l.max_rule_attempts, 16);
+    assert_eq!(l.max_rule_ir_bytes, 16 * 1024);
+    assert_eq!(l.max_capture_bytes, 4 * 1024);
+    assert_eq!(l.max_retained_examples, 512);
+    assert_eq!(l.max_retained_bytes, 8 * 1024 * 1024);
+    assert_eq!(l.max_candidates_per_fit, 1024);
+    assert_eq!(l.max_artifact_bytes, 4 * 1024 * 1024);
+    assert_eq!(l.max_compiled_bytes, 32 * 1024 * 1024);
+    assert_eq!(l.max_audit_events, 0);
+    let p = Policy::default();
+    assert_eq!(p.mode, Mode::Off, "serving defaults OFF");
+    assert_eq!(p.min_holdout_accepted, 299);
+    // Audit retention is not silently ignored: non-zero is rejected.
+    assert!(
+        Engine::new(Policy {
+            limits: Limits {
+                max_audit_events: 1,
+                ..Limits::default()
+            },
+            ..Policy::default()
+        })
+        .is_err()
+    );
+    // Impossible holdout floor is rejected at policy validation.
+    assert!(
+        Engine::new(Policy {
+            min_holdout_accepted: 100_001,
+            ..Policy::default()
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn per_rule_299_floor_not_aggregate() {
+    // Two non-overlapping layouts in one candidate. 299+298 aggregate
+    // evidence must not approve; 299 per rule must.
+    let sch = Schema::new(vec![
+        ("a".into(), FieldType::String),
+        ("b".into(), FieldType::Int),
+    ])
+    .unwrap();
+    let mk = |input: String, a: &str, b: i64| Example {
+        input,
+        output: [
+            ("a".to_string(), Value::String(a.into())),
+            ("b".to_string(), Value::Int(b)),
+        ]
+        .into_iter()
+        .collect(),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    };
+    let rule_a = canonical_rule(vec![
+        lit("A "),
+        cap("a", FieldType::String),
+        lit(" "),
+        cap("b", FieldType::Int),
+        lit("\n"),
+    ]);
+    let rule_b = canonical_rule(vec![
+        lit("B "),
+        cap("a", FieldType::String),
+        lit(" "),
+        cap("b", FieldType::Int),
+        lit("\n"),
+    ]);
+    let e = Engine::new(Policy::default()).unwrap();
+    e.register_task(scope(), sch.clone()).unwrap();
+    let art = artifact_with_valid_digest(&scope(), &sch, &[rule_a, rule_b]);
+    let c = e.import_artifact(&scope(), &art).unwrap();
+    let hold_a: Vec<Example> = (0..299)
+        .map(|i| {
+            mk(
+                format!("A x{i} {}\n", 100 + i),
+                &format!("x{i}"),
+                100 + i as i64,
+            )
+        })
+        .collect();
+    let hold_b298: Vec<Example> = (0..298)
+        .map(|i| {
+            mk(
+                format!("B y{i} {}\n", 200 + i),
+                &format!("y{i}"),
+                200 + i as i64,
+            )
+        })
+        .collect();
+    let mut hold = hold_a.clone();
+    hold.extend(hold_b298);
+    let r = e.evaluate(&scope(), &c.id, &hold).unwrap();
+    assert_eq!(r.accepted_correct, 597);
+    assert!(!r.meets_default_policy);
+    assert!(e.approve(&scope(), &c.id, &r.id).is_err());
+    let mut hold_full = hold_a;
+    hold_full.extend((0..299).map(|i| {
+        mk(
+            format!("B y{i} {}\n", 200 + i),
+            &format!("y{i}"),
+            200 + i as i64,
+        )
+    }));
+    let r2 = e.evaluate(&scope(), &c.id, &hold_full).unwrap();
+    assert!(r2.meets_default_policy);
+    assert!(r2.per_rule_accepted_correct.values().all(|n| *n == 299));
+    e.approve(&scope(), &c.id, &r2.id).unwrap();
+}
+
+#[test]
+fn approval_binds_dataset_evaluator_policy_and_generation() {
+    let e = fresh_engine();
+    let c1 = e.fit(&scope(), &train()).unwrap();
+    let mk2 = |id: &str, amt: i64| Example {
+        input: format!("Other: {id}\nAmount paise: {amt}\n"),
+        output: out(id, amt),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    };
+    let c2 = e
+        .fit(
+            &scope(),
+            &[
+                mk2("INV-2001", 11000),
+                mk2("INV-2002", 22000),
+                mk2("INV-2003", 33000),
+            ],
+        )
+        .unwrap();
+    let hold2: Vec<Example> = (0..299)
+        .map(|i| mk2(&format!("INV-{}", 7000 + i), 2000 + i as i64))
+        .collect();
+    let r1 = e.evaluate(&scope(), &c1.id, &holdout(299)).unwrap();
+    let r2 = e.evaluate(&scope(), &c2.id, &hold2).unwrap();
+    // Dataset/evaluator/policy binding is visible on the report.
+    assert_eq!(r1.holdout_digest.len(), 64);
+    assert_eq!(r1.evaluator_version, "zerocall-evaluator/2");
+    assert_eq!(r1.policy_epoch, 1);
+    assert_eq!(r1.candidate_digest, c1.digest);
+    assert_eq!(
+        (r1.evaluated_generation, r1.evaluated_active_generation),
+        (0, None)
+    );
+    // Promoting c1 makes c2's evidence stale (generation moved).
+    assert_eq!(e.approve(&scope(), &c1.id, &r1.id).unwrap(), 1);
+    assert!(
+        e.approve(&scope(), &c2.id, &r2.id).is_err(),
+        "stale generation"
+    );
+    // Re-evaluation at the current generation approves.
+    let r2b = e.evaluate(&scope(), &c2.id, &hold2).unwrap();
+    assert_eq!(
+        (r2b.evaluated_generation, r2b.evaluated_active_generation),
+        (1, Some(1))
+    );
+    assert_ne!(r2.id, r2b.id, "report identity binds generation");
+    assert_eq!(e.approve(&scope(), &c2.id, &r2b.id).unwrap(), 2);
+    // Disable changes the active generation: evidence gathered before it
+    // is stale even though the generation counter did not move.
+    let r1b = e.evaluate(&scope(), &c1.id, &holdout(299)).unwrap();
+    e.disable(&scope()).unwrap();
+    assert!(
+        e.approve(&scope(), &c1.id, &r1b.id).is_err(),
+        "active changed"
+    );
+    let r1c = e.evaluate(&scope(), &c1.id, &holdout(299)).unwrap();
+    assert_eq!(e.approve(&scope(), &c1.id, &r1c.id).unwrap(), 3);
+}
+
+#[test]
+fn kill_switch_stops_all_serving_and_blocks_promotion() {
+    let (e, cand) = approved_engine();
+    let scope_b = Scope {
+        namespace: "other-tenant".into(),
+        ..scope()
+    };
+    e.register_task(scope_b.clone(), schema()).unwrap();
+    let cb = e.fit(&scope_b, &train()).unwrap();
+    let rb = e.evaluate(&scope_b, &cb.id, &holdout(299)).unwrap();
+    e.approve(&scope_b, &cb.id, &rb.id).unwrap();
+    e.set_mode(&scope_b, Mode::Serve).unwrap();
+    assert!(e.decide(&scope(), &fmt_input("INV-1", 1)).is_hit());
+    assert!(e.decide(&scope_b, &fmt_input("INV-1", 1)).is_hit());
+
+    e.engage_kill_switch().unwrap();
+    assert!(e.kill_switch_engaged());
+    for s in [&scope(), &scope_b] {
+        assert_eq!(
+            miss_reason(&e.decide(s, &fmt_input("INV-1", 1))),
+            "kill_switch"
+        );
+        assert_eq!(
+            e.explain(s, &fmt_input("INV-1", 1)).reason,
+            ExplainReason::KillSwitch
+        );
+    }
+    // Promotion and rollback cannot bypass the kill switch.
+    let r = e.evaluate(&scope(), &cand, &holdout(299)).unwrap();
+    assert!(e.approve(&scope(), &cand, &r.id).is_err());
+    assert!(e.rollback(&scope()).is_err());
+    // Releasing does not resume serving; explicit rollback does.
+    e.release_kill_switch();
+    assert!(!e.kill_switch_engaged());
+    assert_eq!(
+        miss_reason(&e.decide(&scope(), &fmt_input("INV-1", 1))),
+        "no_active_rule"
+    );
+    e.rollback(&scope()).unwrap();
+    assert!(e.decide(&scope(), &fmt_input("INV-1", 1)).is_hit());
+    assert!(!e.decide(&scope_b, &fmt_input("INV-1", 1)).is_hit());
+}
+
+#[test]
+fn explain_finite_reasons_and_rule_version() {
+    let (e, cand) = approved_engine();
+    let before = e.stats(&scope()).unwrap();
+    let x = e.explain(&scope(), &fmt_input("INV-9", 9));
+    assert_eq!(x.reason, ExplainReason::Hit);
+    assert_eq!(x.rule_version, Some(1));
+    assert!(
+        x.rule_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("rule-"))
+    );
+    assert_eq!(x.generation, Some(1));
+    assert_eq!(
+        x.candidate_digest.as_deref(),
+        Some(e.fit(&scope(), &train()).unwrap().digest.as_str())
+    );
+    let _ = cand;
+    for (input, reason) in [
+        ("garbage", ExplainReason::NoRuleMatch),
+        ("", ExplainReason::NoRuleMatch),
+    ] {
+        let x = e.explain(&scope(), input);
+        assert_eq!(x.reason, reason);
+        assert_eq!(x.rule_id, None);
+        assert_eq!(x.rule_version, None);
+    }
+    let ghost = Scope {
+        namespace: "ghost".into(),
+        ..scope()
+    };
+    assert_eq!(
+        e.explain(&ghost, &fmt_input("INV-1", 1)).reason,
+        ExplainReason::UnknownTask
+    );
+    let huge = "A".repeat(65_537);
+    assert_eq!(
+        e.explain(&scope(), &huge).reason,
+        ExplainReason::InputOverLimit
+    );
+    // Explaining does not count as serving in stats.
+    let after = e.stats(&scope()).unwrap();
+    assert_eq!((after.hits, after.misses), (before.hits, before.misses));
+    // Every miss reason string is from the finite set.
+    let finite = [
+        "invalid_scope",
+        "input_over_limit",
+        "kill_switch",
+        "lock_poisoned",
+        "unknown_task",
+        "mode_not_serve",
+        "no_active_rule",
+        "no_rule_match",
+        "conflicting_rules",
+        "rule_attempt_budget",
+    ];
+    for input in ["garbage", "", &huge] {
+        assert!(finite.contains(&miss_reason(&e.decide(&scope(), input))));
+    }
+}
+
+#[test]
+fn retained_bytes_global_across_tasks_no_silent_eviction() {
+    let e = Engine::new(Policy::default()).unwrap();
+    let scope_b = Scope {
+        namespace: "other-tenant".into(),
+        ..scope()
+    };
+    for s in [&scope(), &scope_b] {
+        e.register_task(s.clone(), schema()).unwrap();
+        e.set_mode(s, Mode::Observe).unwrap();
+    }
+    let big_out = |n: usize| {
+        [
+            ("invoice_id".to_string(), Value::String("A".repeat(n))),
+            ("amount_paise".to_string(), Value::Int(1)),
+        ]
+        .into_iter()
+        .collect::<Output>()
+    };
+    // 5 MiB retained in task A; another 5 MiB in task B exceeds the
+    // 8 MiB global budget and is rejected, not evicted from A.
+    e.observe(&scope(), "in-a", Some(big_out(5 * 1024 * 1024)), true)
+        .unwrap();
+    assert!(
+        e.observe(&scope_b, "in-b", Some(big_out(5 * 1024 * 1024)), true)
+            .is_err()
+    );
+    assert_eq!(e.stats(&scope()).unwrap().retained_examples, 1);
+    assert_eq!(e.stats(&scope_b).unwrap().retained_examples, 0);
+    // Clearing A frees the global budget.
+    e.clear(&scope()).unwrap();
+    e.observe(&scope_b, "in-b", Some(big_out(5 * 1024 * 1024)), true)
+        .unwrap();
+    assert_eq!(e.stats(&scope_b).unwrap().retained_examples, 1);
+}
+
+#[test]
+fn simultaneous_fit_limits_reject_not_queue() {
+    // Large-ish training set so synthesis overlaps across threads.
+    let big_train: Vec<Example> = (0..512)
+        .map(|i| Example {
+            input: format!(
+                "Invoice: INV-{i}\nAmount paise: {}\n{}",
+                900_000 + i,
+                "P".repeat(4000)
+            ),
+            output: out(&format!("INV-{i}"), 900_000 + i as i64),
+            label_source: LabelSource::Gold,
+            record_id: None,
+        })
+        .collect();
+    // 1 fit per task: racing fits on one task, some are rejected.
+    let mut observed_rejection = false;
+    for _ in 0..5 {
+        let e = Arc::new(fresh_engine());
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let train_set = Arc::new(big_train.clone());
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let (e, barrier, train_set) = (e.clone(), barrier.clone(), train_set.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    e.fit(&scope(), &train_set).map(|c| c.id)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(
+            results.iter().any(|r| r.is_ok()),
+            "at least one fit succeeds"
+        );
+        if results.iter().any(|r| r.is_err()) {
+            observed_rejection = true;
+            break;
+        }
+    }
+    assert!(
+        observed_rejection,
+        "simultaneous same-task fits must reject"
+    );
+    // 2 fits per engine: racing fits across distinct tasks, some reject.
+    let mut observed_rejection = false;
+    for _ in 0..5 {
+        let e = Arc::new(Engine::new(Policy::default()).unwrap());
+        let scopes: Vec<Scope> = (0..6)
+            .map(|i| Scope {
+                namespace: format!("tenant-{i}"),
+                ..scope()
+            })
+            .collect();
+        for s in &scopes {
+            e.register_task(s.clone(), schema()).unwrap();
+        }
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let train_set = Arc::new(big_train.clone());
+        let handles: Vec<_> = scopes
+            .into_iter()
+            .map(|s| {
+                let (e, barrier, train_set) = (e.clone(), barrier.clone(), train_set.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    e.fit(&s, &train_set).map(|c| c.id)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(results.iter().any(|r| r.is_ok()));
+        if results.iter().any(|r| r.is_err()) {
+            observed_rejection = true;
+            break;
+        }
+    }
+    assert!(
+        observed_rejection,
+        "simultaneous engine fits must reject over 2"
+    );
+}
+
+#[test]
+fn history_full_no_silent_eviction() {
+    let e = fresh_engine();
+    let c = e.fit(&scope(), &train()).unwrap();
+    for generation_no in 1..=128u64 {
+        let r = e.evaluate(&scope(), &c.id, &holdout(299)).unwrap();
+        assert_eq!(e.approve(&scope(), &c.id, &r.id).unwrap(), generation_no);
+    }
+    e.set_mode(&scope(), Mode::Serve).unwrap();
+    // 129th approval is rejected explicitly; generation 128 still serves
+    // and rollback depth is intact (nothing was silently evicted).
+    let r = e.evaluate(&scope(), &c.id, &holdout(299)).unwrap();
+    assert!(e.approve(&scope(), &c.id, &r.id).is_err());
+    match e.decide(&scope(), &fmt_input("INV-1", 1)) {
+        Decision::Hit { generation, .. } => assert_eq!(generation, 128),
+        d => panic!("expected hit, got {d:?}"),
+    }
+    assert_eq!(e.rollback(&scope()).unwrap(), 127);
+}
+
+#[test]
+fn zero_limits_and_export_size_fail_closed() {
+    // Candidate storage cap 0 stores nothing.
+    let p = Policy {
+        limits: Limits {
+            max_candidates_per_fit: 0,
+            ..Limits::default()
+        },
+        ..Policy::default()
+    };
+    let e = Engine::new(p).unwrap();
+    e.register_task(scope(), schema()).unwrap();
+    assert!(e.fit(&scope(), &train()).is_err());
+    assert_eq!(e.stats(&scope()).unwrap().candidates, 0);
+    // Export over the artifact byte limit fails instead of truncating.
+    let p = Policy {
+        limits: Limits {
+            max_artifact_bytes: 10,
+            ..Limits::default()
+        },
+        ..Policy::default()
+    };
+    let e = Engine::new(p).unwrap();
+    e.register_task(scope(), schema()).unwrap();
+    let c = e.fit(&scope(), &train()).unwrap();
+    assert!(e.export_candidate(&scope(), &c.id).is_err());
+}
+
+#[test]
+fn vm_grammar_version_and_absolute_caps() {
+    let mut rule = evil_rule();
+    assert!(vm_execute(&rule, "X INV-1 100\n", &Limits::default()).is_some());
+    rule.grammar_version = 99;
+    assert!(vm_execute(&rule, "X INV-1 100\n", &Limits::default()).is_none());
+    // Hand-built unbounded limits are clamped to policy ceilings.
+    let huge_limits = Limits {
+        max_input_bytes: usize::MAX,
+        max_capture_bytes: usize::MAX,
+        max_rule_attempts: usize::MAX,
+        ..Limits::default()
+    };
+    let big_input = format!("X {} 100\n", "A".repeat(1_048_577));
+    assert!(vm_execute(&evil_rule(), &big_input, &huge_limits).is_none());
+    let rules65: Vec<Rule> = (0..65).map(|_| evil_rule()).collect();
+    assert_eq!(
+        execute_rules(&rules65, "X INV-1 100\n", &huge_limits),
+        Err("rule_attempt_budget")
+    );
+}
+
+#[test]
+fn record_shadow_mode_gate_and_fit_output_bytes_counted() {
+    let e = fresh_engine();
+    // record_shadow outside shadow mode is rejected.
+    assert!(e.record_shadow(&scope(), None, &out("INV-1", 1)).is_err());
+    e.set_mode(&scope(), Mode::Shadow).unwrap();
+    e.record_shadow(&scope(), None, &out("INV-1", 1)).unwrap();
+    // Fit byte budget counts outputs: inputs alone fit in 100 bytes,
+    // inputs+outputs do not.
+    let p = Policy {
+        limits: Limits {
+            max_retained_bytes: 100,
+            ..Limits::default()
+        },
+        ..Policy::default()
+    };
+    let e2 = Engine::new(p).unwrap();
+    e2.register_task(scope(), schema()).unwrap();
+    assert!(e2.fit(&scope(), &train()).is_err());
+}
+
+#[test]
+fn unicode_literal_layout_trains_and_serves_exactly() {
+    let sch = Schema::new(vec![
+        ("a".into(), FieldType::String),
+        ("b".into(), FieldType::Int),
+    ])
+    .unwrap();
+    let e = Engine::new(Policy::default()).unwrap();
+    e.register_task(scope(), sch).unwrap();
+    let mk = |a: &str, b: i64| Example {
+        input: format!("K {a}é {b}\n"),
+        output: [
+            ("a".to_string(), Value::String(a.into())),
+            ("b".to_string(), Value::Int(b)),
+        ]
+        .into_iter()
+        .collect(),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    };
+    let c = e
+        .fit(&scope(), &[mk("foo", 1), mk("bar", 2), mk("baz", 3)])
+        .unwrap();
+    let hold: Vec<Example> = (0..299)
+        .map(|i| mk(&format!("h{i}"), 100 + i as i64))
+        .collect();
+    let r = e.evaluate(&scope(), &c.id, &hold).unwrap();
+    e.approve(&scope(), &c.id, &r.id).unwrap();
+    e.set_mode(&scope(), Mode::Serve).unwrap();
+    assert!(e.decide(&scope(), "K quxé 42\n").is_hit());
+    assert!(!e.decide(&scope(), "K quxe 42\n").is_hit());
+    assert!(!e.decide(&scope(), "K quxéé 42\n").is_hit());
 }

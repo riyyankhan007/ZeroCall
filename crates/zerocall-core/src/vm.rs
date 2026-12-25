@@ -1,5 +1,7 @@
-use crate::dsl::{Rule, Segment};
-use crate::policy::Limits;
+use crate::dsl::{GRAMMAR_VERSION, Rule, Segment};
+use crate::policy::{
+    Limits, MAX_CAPTURE_BYTES_CEILING, MAX_INPUT_BYTES_CEILING, MAX_RULE_ATTEMPTS_CEILING,
+};
 use crate::types::{FieldType, Output, Value};
 
 fn is_token_byte(b: u8) -> bool {
@@ -30,14 +32,19 @@ pub fn parse_canonical_i64(s: &str) -> Option<i64> {
 
 /// Bounded deterministic VM. Full-input match only; any deviation is a miss (None).
 pub fn execute(rule: &Rule, input: &str, limits: &Limits) -> Option<Output> {
-    if input.len() > limits.max_input_bytes || input.contains('\0') {
+    // Effective caps clamp hand-built limits to the policy ceilings.
+    if input.len() > limits.max_input_bytes.min(MAX_INPUT_BYTES_CEILING) || input.contains('\0') {
         return None;
     }
     // Defense in depth for unvalidated rules reaching the VM directly:
     // the compiler rejects these, and the VM must fail closed too.
-    if rule.segments.is_empty() || rule.segments.len() > 64 {
+    if rule.grammar_version != GRAMMAR_VERSION
+        || rule.segments.is_empty()
+        || rule.segments.len() > 64
+    {
         return None;
     }
+    let max_capture_bytes = limits.max_capture_bytes.min(MAX_CAPTURE_BYTES_CEILING);
     let bytes = input.as_bytes();
     let mut pos = 0usize;
     let mut out = Output::new();
@@ -79,7 +86,7 @@ pub fn execute(rule: &Rule, input: &str, limits: &Limits) -> Option<Output> {
                 let captured = &input[start..pos];
                 if captured.is_empty()
                     || captured.len() > *max_bytes
-                    || captured.len() > limits.max_capture_bytes
+                    || captured.len() > max_capture_bytes
                 {
                     return None;
                 }
@@ -110,7 +117,7 @@ pub fn execute_rules(
     input: &str,
     limits: &Limits,
 ) -> Result<Option<(Output, String)>, &'static str> {
-    if rules.len() > limits.max_rule_attempts {
+    if rules.len() > limits.max_rule_attempts.min(MAX_RULE_ATTEMPTS_CEILING) {
         return Err("rule_attempt_budget");
     }
     let mut hits: Vec<(Output, String)> = Vec::new();

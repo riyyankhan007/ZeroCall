@@ -1,11 +1,19 @@
-use crate::dsl::{Candidate, sha256_hex};
-use crate::policy::{Limits, zero_error_upper_bound_95};
-use crate::types::{Error, Example, LabelSource, Result, Scope, invalid};
+use crate::dsl::{Candidate, DigestBuilder, train_input_hash};
+use crate::policy::{
+    Limits, MAX_HOLDOUT_EXAMPLES, MAX_INPUT_BYTES_CEILING, zero_error_upper_bound_95,
+};
+use crate::types::{Error, Example, LabelSource, Result, Scope, Value, invalid};
 use crate::vm::execute_rules;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+
+/// Evaluator identity bound into every report; approval requires the
+/// current evaluator, so evidence from a different evaluator version
+/// cannot promote a candidate.
+pub const EVALUATOR_VERSION: &str = "zerocall-evaluator/2";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Report {
     pub id: String,
     pub candidate_id: String,
@@ -17,7 +25,17 @@ pub struct Report {
     pub abstained: usize,
     pub label_source: LabelSource,
     pub policy_epoch: u64,
+    /// Dataset binding: digest of the exact holdout evidence list.
     pub holdout_digest: String,
+    pub evaluator_version: String,
+    /// Task generation (and active generation) at evaluation time.
+    /// Approval requires both unchanged, so stale evidence gathered
+    /// before another promotion/rollback/disable cannot promote.
+    pub evaluated_generation: u64,
+    pub evaluated_active_generation: Option<u64>,
+    /// Accepted-correct count per rule id. The 299 floor applies per
+    /// rule/format, never in aggregate across rules.
+    pub per_rule_accepted_correct: BTreeMap<String, usize>,
     /// One-sided 95% upper bound on accepted-case error rate; only exact for zero errors.
     pub error_upper_bound_95: Option<f64>,
     pub meets_default_policy: bool,
@@ -30,42 +48,54 @@ pub fn evaluate(
     min_accepted: usize,
     policy_epoch: u64,
 ) -> Result<Report> {
-    candidate.scope.validate()?;
-    candidate.schema.validate()?;
+    // Identity includes canonical train-input provenance: a candidate
+    // whose leakage set is missing/altered cannot gather evidence at all,
+    // however it was constructed. Leakage unknown == fail closed.
+    candidate.validate_identity()?;
     if holdout.is_empty() {
         return Err(Error::Insufficient("empty holdout".into()));
     }
     // Holdout is caller-supplied and otherwise unbounded: cap count and
     // total bytes so evaluation cannot be used as a memory/time sink.
-    const MAX_HOLDOUT_EXAMPLES: usize = 100_000;
     const MAX_HOLDOUT_BYTES: usize = 64 * 1024 * 1024;
     if holdout.len() > MAX_HOLDOUT_EXAMPLES {
         return Err(Error::Limit("holdout too large".into()));
     }
     let holdout_bytes = holdout.iter().fold(0usize, |acc, e| {
-        acc.saturating_add(e.input.len())
-            .saturating_add(e.output.values().map(|v| v.repr().len()).sum::<usize>())
+        acc.saturating_add(e.input.len()).saturating_add(
+            e.output
+                .values()
+                .fold(0usize, |a, v| a.saturating_add(v.repr_len())),
+        )
     });
     if holdout_bytes > MAX_HOLDOUT_BYTES {
         return Err(Error::Limit("holdout bytes over limit".into()));
     }
-    let train: HashSet<&str> = candidate.train_inputs.iter().map(|s| s.as_str()).collect();
+    let train_hashes: HashSet<&str> = candidate
+        .train_input_hashes
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+    let max_input_bytes = limits.max_input_bytes.min(MAX_INPUT_BYTES_CEILING);
     let mut seen_inputs = HashSet::new();
     let mut seen_records = HashSet::new();
     let mut label_source: Option<LabelSource> = None;
     for ex in holdout {
-        if ex.input.len() > limits.max_input_bytes || ex.input.contains('\0') {
+        if ex.input.len() > max_input_bytes || ex.input.contains('\0') {
             return invalid("holdout input over limit or contains NUL");
         }
         candidate.schema.validate_output(&ex.output)?;
-        if train.contains(ex.input.as_str()) {
+        // Overlap is checked by hash, so imported candidates (which never
+        // carried raw training inputs) get exactly the same protection as
+        // locally fitted ones.
+        if train_hashes.contains(train_input_hash(&candidate.scope, &ex.input).as_str()) {
             return invalid("holdout overlaps training input (leaked holdout)");
         }
         if !seen_inputs.insert(ex.input.as_str()) {
             return invalid("duplicate holdout input does not count as independent evidence");
         }
         if let Some(rid) = &ex.record_id {
-            if rid.is_empty() || rid.len() > 128 {
+            if rid.is_empty() || rid.len() > 128 || rid.chars().any(|c| c.is_control()) {
                 return invalid("bad holdout record_id");
             }
             if !seen_records.insert(rid.as_str()) {
@@ -79,46 +109,75 @@ pub fn evaluate(
         }
     }
     let (mut correct, mut incorrect, mut abstained) = (0usize, 0usize, 0usize);
+    let mut per_rule_accepted_correct: BTreeMap<String, usize> = candidate
+        .rules
+        .iter()
+        .map(|r| (r.id.clone(), 0usize))
+        .collect();
     for ex in holdout {
         match execute_rules(&candidate.rules, &ex.input, limits) {
-            Ok(Some((out, _))) => {
+            Ok(Some((out, rule_id))) => {
                 if out == ex.output {
-                    correct += 1;
+                    correct = correct.saturating_add(1);
+                    let n = per_rule_accepted_correct.entry(rule_id).or_insert(0);
+                    *n = n.saturating_add(1);
                 } else {
-                    incorrect += 1;
+                    incorrect = incorrect.saturating_add(1);
                 }
             }
-            Ok(None) | Err(_) => abstained += 1,
+            Ok(None) | Err(_) => abstained = abstained.saturating_add(1),
         }
     }
     let accepted = correct + incorrect;
-    // Bind the digest to inputs AND expected outputs AND label source with
-    // length prefixes: joining inputs alone would let the same report id
-    // stand for different expected outputs, and separator joins are
-    // ambiguous when inputs contain the separator.
-    let mut digest_input = Vec::new();
+    // Bind the digest to inputs AND expected outputs AND label source AND
+    // record ids, streamed field-by-field with length prefixes (no
+    // whole-holdout copy): joining inputs alone would let the same report
+    // id stand for different expected outputs, and separator joins are
+    // ambiguous when inputs contain the separator. Order-sensitive by
+    // design: the digest identifies this exact evidence list.
+    let mut b = DigestBuilder::new("zerocall/holdout/v2");
+    b.usize_field(holdout.len());
     for e in holdout {
-        let output_json = serde_json::to_string(&e.output).unwrap_or_default();
-        for part in [
-            e.input.as_bytes(),
-            output_json.as_bytes(),
-            format!("{:?}", e.label_source).as_bytes(),
-            e.record_id.as_deref().unwrap_or("").as_bytes(),
-        ] {
-            digest_input.extend_from_slice(&(part.len() as u64).to_be_bytes());
-            digest_input.extend_from_slice(part);
+        b.str_field(&e.input);
+        b.usize_field(e.output.len());
+        for (k, v) in &e.output {
+            b.str_field(k);
+            match v {
+                Value::String(s) => {
+                    b.str_field("string").str_field(s);
+                }
+                Value::Int(i) => {
+                    b.str_field("int").u64_field(*i as u64);
+                }
+            }
+        }
+        b.str_field(match e.label_source {
+            LabelSource::Gold => "gold",
+            LabelSource::Teacher => "teacher",
+        });
+        match &e.record_id {
+            Some(rid) => {
+                b.str_field("record").str_field(rid);
+            }
+            None => {
+                b.str_field("no-record");
+            }
         }
     }
-    let holdout_digest = sha256_hex(&digest_input);
+    let holdout_digest = b.finish_hex();
     let ls = label_source.ok_or_else(|| Error::Insufficient("empty holdout".into()))?;
-    // The 299-case gold floor is constitutional; a caller passing a smaller
-    // minimum must not make a report claim it meets policy.
-    let meets = ls == LabelSource::Gold && incorrect == 0 && correct >= min_accepted.max(299);
+    // The 299-case gold floor is constitutional and per rule/format: a
+    // caller passing a smaller minimum, or a candidate whose evidence is
+    // concentrated in one rule while another is unevidenced, must not
+    // make a report claim it meets policy.
+    let floor = min_accepted.max(299);
+    let meets = ls == LabelSource::Gold
+        && incorrect == 0
+        && !candidate.rules.is_empty()
+        && per_rule_accepted_correct.len() == candidate.rules.len()
+        && per_rule_accepted_correct.values().all(|n| *n >= floor);
     Ok(Report {
-        id: format!(
-            "rep-{}",
-            &sha256_hex(format!("{}:{}", candidate.digest, holdout_digest).as_bytes())[..12]
-        ),
+        id: report_id(&candidate.digest, &holdout_digest, 0, None),
         candidate_id: candidate.id.clone(),
         candidate_digest: candidate.digest.clone(),
         scope: candidate.scope.clone(),
@@ -129,6 +188,10 @@ pub fn evaluate(
         label_source: ls,
         policy_epoch,
         holdout_digest,
+        evaluator_version: EVALUATOR_VERSION.to_string(),
+        evaluated_generation: 0,
+        evaluated_active_generation: None,
+        per_rule_accepted_correct,
         error_upper_bound_95: if incorrect == 0 {
             zero_error_upper_bound_95(accepted)
         } else {
@@ -136,4 +199,30 @@ pub fn evaluate(
         },
         meets_default_policy: meets,
     })
+}
+
+/// Report identity: 128 bits over candidate digest (incl. train
+/// provenance) + holdout dataset digest + evaluator version + generation
+/// binding, so a report id cannot be ground into colliding with a
+/// different report or reused across generations.
+pub fn report_id(
+    candidate_digest: &str,
+    holdout_digest: &str,
+    evaluated_generation: u64,
+    evaluated_active_generation: Option<u64>,
+) -> String {
+    let mut b = DigestBuilder::new("zerocall/report/v2");
+    b.str_field(candidate_digest)
+        .str_field(holdout_digest)
+        .str_field(EVALUATOR_VERSION)
+        .u64_field(evaluated_generation);
+    match evaluated_active_generation {
+        Some(g) => {
+            b.str_field("active").u64_field(g);
+        }
+        None => {
+            b.str_field("no-active");
+        }
+    }
+    format!("rep-{}", &b.finish_hex()[..32])
 }

@@ -1,13 +1,17 @@
 use crate::compiler::validate_rule;
 use crate::dsl::{
-    Candidate, CandidateState, GRAMMAR_VERSION, Rule, Segment, candidate_digest, rule_id,
+    Candidate, CandidateState, GRAMMAR_VERSION, Rule, Segment, candidate_digest, candidate_id,
+    rule_id, train_input_hash,
 };
-use crate::policy::Limits;
+use crate::policy::{
+    Limits, MAX_CAPTURE_BYTES_CEILING, MAX_INPUT_BYTES_CEILING, MAX_RETAINED_BYTES_CEILING,
+    MAX_RETAINED_EXAMPLES_CEILING,
+};
 use crate::types::{Error, Example, FieldType, Result, Schema, Scope, Value, invalid};
 use crate::vm::{parse_canonical_i64, valid_token};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-fn align(schema: &Schema, ex: &Example, limits: &Limits) -> Option<Vec<Segment>> {
+fn align(schema: &Schema, ex: &Example, max_capture_bytes: usize) -> Option<Vec<Segment>> {
     // Find unique span for every field value; reject absent/duplicated/ambiguous.
     let mut spans: Vec<(usize, usize, String, FieldType)> = Vec::new();
     for f in &schema.fields {
@@ -26,7 +30,7 @@ fn align(schema: &Schema, ex: &Example, limits: &Limits) -> Option<Vec<Segment>>
             }
             _ => return None,
         }
-        if repr.len() > limits.max_capture_bytes {
+        if repr.len() > max_capture_bytes {
             return None; // can never be captured under the configured limit
         }
         let occ: Vec<usize> = ex.input.match_indices(&repr).map(|(i, _)| i).collect();
@@ -35,9 +39,16 @@ fn align(schema: &Schema, ex: &Example, limits: &Limits) -> Option<Vec<Segment>>
         }
         // match_indices is non-overlapping: "aa" in "aaa" reports one hit but
         // also occurs at offset 1. Any second occurrence must start inside
-        // the first span, so check those starts explicitly (ambiguity).
-        for start in (occ[0] + 1)..(occ[0] + repr.len()) {
-            if ex.input.get(start..start + repr.len()) == Some(repr.as_str()) {
+        // the first span, so search only the bounded window that could
+        // contain such a start (ambiguity), not every offset by hand.
+        if repr.len() > 1 {
+            let mut window_end = (occ[0] + 2 * repr.len() - 1).min(ex.input.len());
+            while window_end > occ[0] + 1 && !ex.input.is_char_boundary(window_end) {
+                window_end -= 1;
+            }
+            if let Some(rel) = ex.input[occ[0] + 1..window_end].find(repr.as_str())
+                && occ[0] + 1 + rel < occ[0] + repr.len()
+            {
                 return None;
             }
         }
@@ -62,7 +73,7 @@ fn align(schema: &Schema, ex: &Example, limits: &Limits) -> Option<Vec<Segment>>
         segments.push(Segment::Capture {
             field: name.clone(),
             ty: *ty,
-            max_bytes: limits.max_capture_bytes,
+            max_bytes: max_capture_bytes,
         });
         pos = *end;
     }
@@ -83,20 +94,32 @@ pub fn synthesize(
 ) -> Result<Candidate> {
     scope.validate()?;
     schema.validate()?;
-    if examples.len() > limits.max_retained_examples {
+    // Effective caps clamp hand-built limits to the policy ceilings.
+    let max_examples = limits
+        .max_retained_examples
+        .min(MAX_RETAINED_EXAMPLES_CEILING);
+    let max_bytes = limits.max_retained_bytes.min(MAX_RETAINED_BYTES_CEILING);
+    let max_input_bytes = limits.max_input_bytes.min(MAX_INPUT_BYTES_CEILING);
+    let max_capture_bytes = limits.max_capture_bytes.min(MAX_CAPTURE_BYTES_CEILING);
+    if examples.len() > max_examples {
         return Err(Error::Limit("too many training examples".into()));
     }
-    let total_bytes: usize = examples
-        .iter()
-        .map(|e| e.input.len())
-        .fold(0usize, |a, b| a.saturating_add(b));
-    if total_bytes > limits.max_retained_bytes {
+    // Count output bytes too: a huge output string must not bypass the
+    // training-byte budget just because its input is small.
+    let total_bytes: usize = examples.iter().fold(0usize, |acc, e| {
+        acc.saturating_add(e.input.len()).saturating_add(
+            e.output
+                .values()
+                .fold(0usize, |a, v| a.saturating_add(v.repr_len())),
+        )
+    });
+    if total_bytes > max_bytes {
         return Err(Error::Limit("training bytes over limit".into()));
     }
     // Distinct inputs; contradictory labels rejected; duplicates do not increase support.
     let mut by_input: HashMap<&str, &Example> = HashMap::new();
     for ex in examples {
-        if ex.input.len() > limits.max_input_bytes || ex.input.contains('\0') {
+        if ex.input.len() > max_input_bytes || ex.input.contains('\0') {
             return invalid("training input over limit or contains NUL");
         }
         schema.validate_output(&ex.output)?;
@@ -117,15 +140,14 @@ pub fn synthesize(
             distinct.len()
         )));
     }
-    type Group = (Vec<Segment>, Vec<(String, crate::types::Output)>);
-    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    // Keyed by the segments themselves: no serialization step whose
+    // failure could merge distinct layouts under one key.
+    let mut groups: BTreeMap<Vec<Segment>, Vec<(String, crate::types::Output)>> = BTreeMap::new();
     for ex in &distinct {
-        if let Some(segments) = align(schema, ex, limits) {
-            let key = serde_json::to_string(&segments).unwrap_or_default();
+        if let Some(segments) = align(schema, ex, max_capture_bytes) {
             groups
-                .entry(key)
-                .or_insert_with(|| (segments, Vec::new()))
-                .1
+                .entry(segments)
+                .or_default()
                 .push((ex.input.clone(), ex.output.clone()));
         }
     }
@@ -134,8 +156,7 @@ pub fn synthesize(
     }
     let mut rules = Vec::new();
     let mut support = 0usize;
-    let mut train_inputs = Vec::new();
-    for (_, (segments, inputs)) in groups {
+    for (segments, inputs) in groups {
         if inputs.len() < 3 {
             continue;
         }
@@ -156,8 +177,7 @@ pub fn synthesize(
         if !reproduces {
             continue;
         }
-        support += inputs.len();
-        train_inputs.extend(inputs.into_iter().map(|(i, _)| i));
+        support = support.saturating_add(inputs.len());
         rules.push(rule);
     }
     if rules.is_empty() {
@@ -174,7 +194,7 @@ pub fn synthesize(
     let mut compiled_bytes = 0usize;
     for rule in &rules {
         if !rule_ids.insert(&rule.id) {
-            return invalid("duplicate rule id (digest-prefix collision)");
+            return invalid("duplicate rule id (digest collision)");
         }
         compiled_bytes = compiled_bytes.saturating_add(
             serde_json::to_string(rule)
@@ -186,17 +206,25 @@ pub fn synthesize(
         return Err(Error::Limit("compiled candidate over limit".into()));
     }
     rules.sort_by(|a, b| a.id.cmp(&b.id));
-    let digest = candidate_digest(scope, schema, &rules);
-    let seen: HashSet<&String> = train_inputs.iter().collect();
-    let _ = seen;
+    // Provenance covers every distinct input presented to fit, not only
+    // the supporting ones: non-supporting inputs were still seen by the
+    // learner, so a holdout containing one is not independent evidence.
+    // Hashes only; raw inputs are dropped here.
+    let mut train_input_hashes: Vec<String> = by_input
+        .keys()
+        .map(|input| train_input_hash(scope, input))
+        .collect();
+    train_input_hashes.sort_unstable();
+    train_input_hashes.dedup();
+    let digest = candidate_digest(scope, schema, &rules, &train_input_hashes);
     Ok(Candidate {
-        id: format!("cand-{}", &digest[..12]),
+        id: candidate_id(&digest),
         digest,
         scope: scope.clone(),
         schema: schema.clone(),
         rules,
         state: CandidateState::Candidate,
-        train_inputs,
+        train_input_hashes,
         support,
     })
 }

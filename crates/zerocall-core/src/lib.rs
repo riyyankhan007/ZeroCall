@@ -14,11 +14,15 @@ pub mod registry;
 pub mod router;
 pub mod types;
 pub mod vm;
-pub use dsl::{Candidate, Rule, Segment};
+pub use dsl::{
+    ARTIFACT_VERSION, Candidate, MAX_TRAIN_INPUT_HASHES, MIN_TRAIN_INPUT_HASHES, Rule, Segment,
+    train_input_hash, validate_train_input_hashes,
+};
 pub use evaluation::Report;
 pub use metrics::Stats;
 pub use policy::{Limits, Policy};
-pub use registry::Engine;
+pub use registry::{Engine, MAX_SIMULTANEOUS_FITS_PER_ENGINE, MAX_SIMULTANEOUS_FITS_PER_TASK};
 pub use types::{
-    Decision, Error, Example, FieldType, LabelSource, Mode, Output, Result, Schema, Scope, Value,
+    Decision, Error, Example, ExplainReason, Explanation, FieldType, LabelSource, Mode, Output,
+    Result, Schema, Scope, Value,
 };

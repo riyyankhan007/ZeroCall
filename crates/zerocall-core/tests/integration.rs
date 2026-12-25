@@ -181,6 +181,10 @@ fn export_import_inactive_and_tamper() {
     let e = approved_engine();
     let c = e.fit(&scope(), &train()).unwrap();
     let artifact = e.export_candidate(&scope(), &c.id).unwrap();
+    // v2 artifact: train-input hashes only, never raw training inputs.
+    assert!(artifact.contains("\"artifact_version\":2"));
+    assert!(artifact.contains("\"train_input_hashes\""));
+    assert!(!artifact.contains("INV-1001"));
     let e2 = Engine::new(Policy::default()).unwrap();
     e2.register_task(scope(), schema()).unwrap();
     let imported = e2.import_artifact(&scope(), &artifact).unwrap();
@@ -193,7 +197,11 @@ fn export_import_inactive_and_tamper() {
     let tampered = artifact.replace("Invoice: ", "Invoice; ");
     assert!(e2.import_artifact(&scope(), &tampered).is_err());
     assert!(e2.import_artifact(&scope(), "not json").is_err());
-    // imported can be approved only with fresh gold evidence
+    // imported rejects a leaked holdout, and can be approved only with
+    // fresh independent gold evidence
+    let mut leaked = holdout(298);
+    leaked.push(train()[0].clone());
+    assert!(e2.evaluate(&scope(), &imported.id, &leaked).is_err());
     let r = e2.evaluate(&scope(), &imported.id, &holdout(299)).unwrap();
     e2.approve(&scope(), &imported.id, &r.id).unwrap();
     assert!(

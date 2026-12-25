@@ -27,7 +27,7 @@ pub fn invalid<T>(m: impl Into<String>) -> Result<T> {
     Err(Error::Invalid(m.into()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FieldType {
     String,
@@ -35,6 +35,7 @@ pub enum FieldType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Field {
     pub name: String,
     #[serde(rename = "type")]
@@ -42,6 +43,7 @@ pub struct Field {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Schema {
     pub fields: Vec<Field>,
 }
@@ -71,10 +73,10 @@ impl Schema {
                     .chars()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
             {
-                return invalid(format!("bad field name {}", f.name));
+                return invalid("bad field name");
             }
             if !seen.insert(&f.name) {
-                return invalid(format!("duplicate field {}", f.name));
+                return invalid("duplicate field");
             }
         }
         Ok(())
@@ -90,7 +92,7 @@ impl Schema {
             match (f.ty, out.get(&f.name)) {
                 (FieldType::String, Some(Value::String(_))) => {}
                 (FieldType::Int, Some(Value::Int(_))) => {}
-                _ => return invalid(format!("output field {} missing or wrong type", f.name)),
+                _ => return invalid("output field missing or wrong type"),
             }
         }
         Ok(())
@@ -104,6 +106,22 @@ pub enum Value {
     Int(i64),
 }
 impl Value {
+    /// Length of `repr()` without allocating it (byte accounting over
+    /// caller-supplied outputs must not clone every string).
+    pub fn repr_len(&self) -> usize {
+        match self {
+            Value::String(s) => s.len(),
+            Value::Int(i) => {
+                let mut n = i.unsigned_abs();
+                let mut digits = 1;
+                while n >= 10 {
+                    n /= 10;
+                    digits += 1;
+                }
+                digits + usize::from(*i < 0)
+            }
+        }
+    }
     pub fn repr(&self) -> String {
         match self {
             Value::String(s) => s.clone(),
@@ -114,6 +132,7 @@ impl Value {
 pub type Output = BTreeMap<String, Value>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scope {
     pub namespace: String,
     pub name: String,
@@ -166,7 +185,7 @@ impl Mode {
             "observe" => Ok(Mode::Observe),
             "shadow" => Ok(Mode::Shadow),
             "serve" => Ok(Mode::Serve),
-            _ => invalid(format!("unknown mode {s}")),
+            _ => invalid("unknown mode"),
         }
     }
     pub fn as_str(&self) -> &'static str {
@@ -190,12 +209,13 @@ impl LabelSource {
         match s {
             "gold" => Ok(LabelSource::Gold),
             "teacher" => Ok(LabelSource::Teacher),
-            _ => invalid(format!("unknown label_source {s}")),
+            _ => invalid("unknown label_source"),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Example {
     pub input: String,
     pub output: Output,
@@ -231,4 +251,52 @@ impl Decision {
     pub fn is_hit(&self) -> bool {
         matches!(self, Decision::Hit { .. })
     }
+}
+
+/// Finite explanation reasons. Every miss carries exactly one of these
+/// (as `Decision::Miss.reason` strings); there are no free-form reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplainReason {
+    Hit,
+    InvalidScope,
+    InputOverLimit,
+    KillSwitch,
+    LockPoisoned,
+    UnknownTask,
+    ModeNotServe,
+    NoActiveRule,
+    NoRuleMatch,
+    ConflictingRules,
+    RuleAttemptBudget,
+}
+impl ExplainReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExplainReason::Hit => "hit",
+            ExplainReason::InvalidScope => "invalid_scope",
+            ExplainReason::InputOverLimit => "input_over_limit",
+            ExplainReason::KillSwitch => "kill_switch",
+            ExplainReason::LockPoisoned => "lock_poisoned",
+            ExplainReason::UnknownTask => "unknown_task",
+            ExplainReason::ModeNotServe => "mode_not_serve",
+            ExplainReason::NoActiveRule => "no_active_rule",
+            ExplainReason::NoRuleMatch => "no_rule_match",
+            ExplainReason::ConflictingRules => "conflicting_rules",
+            ExplainReason::RuleAttemptBudget => "rule_attempt_budget",
+        }
+    }
+}
+
+/// Why a decision happened: finite reason, plus the serving rule's id and
+/// grammar (rule) version, candidate digest and generation on a hit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Explanation {
+    pub decision: Decision,
+    pub reason: ExplainReason,
+    pub rule_id: Option<String>,
+    pub rule_version: Option<u32>,
+    pub candidate_digest: Option<String>,
+    pub generation: Option<u64>,
 }
