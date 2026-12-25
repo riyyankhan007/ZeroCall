@@ -1,0 +1,12 @@
+[package]
+name = "zerocall-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+[dependencies]
+zerocall-core = { path = "../zerocall-core" }
+pyo3 = { version = "0.24", features = ["abi3-py310", "extension-module"] }
+serde_json = "1"
