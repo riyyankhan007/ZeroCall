@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+[project]
+name = "zerocall"
+version = "0.1.0"
+description = "Embedded adaptive inference-elimination engine"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = []
+[tool.maturin]
+manifest-path = "crates/zerocall-python/Cargo.toml"
+python-source = "python"
+module-name = "zerocall._native"

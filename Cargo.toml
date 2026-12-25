@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/zerocall-core", "crates/zerocall-python"]
+resolver = "2"
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
