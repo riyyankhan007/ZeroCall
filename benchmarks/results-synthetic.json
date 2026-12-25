@@ -1,0 +1,29 @@
+{
+  "kind": "synthetic-mechanics-only",
+  "families": {
+    "invoice": {
+      "n": 10000,
+      "correct": 10000,
+      "callback_calls": 0,
+      "p50_ms": 0.003055,
+      "p95_ms": 0.003164,
+      "p99_ms": 0.004447
+    },
+    "log": {
+      "n": 10000,
+      "correct": 10000,
+      "callback_calls": 0,
+      "p50_ms": 0.002974,
+      "p95_ms": 0.003034,
+      "p99_ms": 0.00621
+    },
+    "support": {
+      "n": 10000,
+      "correct": 10000,
+      "callback_calls": 0,
+      "p50_ms": 0.003055,
+      "p95_ms": 0.003135,
+      "p99_ms": 0.00701
+    }
+  }
+}
