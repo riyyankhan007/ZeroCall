@@ -6,10 +6,11 @@ unchanged, bool != int, >=299 independent gold accepted with zero false
 accepts before serving, fail-closed on any deviation, no hidden
 telemetry/audit/retention.
 
-Tests marked @unittest.expectedFailure encode the constitution behaviour
-for known SDK defects (see docs/requirements-matrix.md); they will report
-as unexpected successes once the SDK is fixed, which is the signal to
-remove the marker. They are not assertions of current behaviour.
+The test_defect_* tests are regression tests for SDK defects fixed in
+084e0aa (post-callback bookkeeping discarding results, Policy mutation
+enabling retention, untyped errors); they assert the fixed behaviour.
+Label provenance (ADR-010): fit defaults to teacher, evaluate requires an
+explicit label_source -- gold is never a silent default.
 """
 import os
 import tempfile
@@ -48,7 +49,7 @@ class Helpers:
 
     def approve(self, task):
         candidate = task.fit(train())
-        report = task.evaluate(candidate, gold(299))
+        report = task.evaluate(candidate, gold(299), label_source="gold")
         self.assertTrue(report.meets_default_policy, report)
         self.assertEqual(report.accepted_incorrect, 0)
         task.approve(candidate, report)
@@ -97,7 +98,7 @@ class ZeroCallTest(Helpers, unittest.TestCase):
     def test_298_insufficient_teacher_rejected(self):
         _, task = self.make_task()
         candidate = task.fit(train())
-        report = task.evaluate(candidate, gold(298))
+        report = task.evaluate(candidate, gold(298), label_source="gold")
         with self.assertRaises(ZeroCallError):
             task.approve(candidate, report)
         teacher = task.evaluate(candidate, gold(299), label_source="teacher")
@@ -147,7 +148,7 @@ class ZeroCallTest(Helpers, unittest.TestCase):
         imported = task2.import_artifact(artifact)
         task2.set_mode("serve")
         self.assertEqual(task2.decide(HIT_INPUT)["kind"], "miss")
-        report = task2.evaluate(imported, gold(299))
+        report = task2.evaluate(imported, gold(299), label_source="gold")
         task2.approve(imported, report)
         self.assertEqual(task2.decide(HIT_INPUT)["kind"], "hit")
 
@@ -343,8 +344,8 @@ class ShadowObserveTest(Helpers, unittest.TestCase):
 
     # --- known defects: post-callback bookkeeping must never lose the result ---
     def test_defect_shadow_invalid_typed_output_still_returns_result(self):
-        # bool/float/huge-int/None field values currently make record_shadow
-        # raise ZeroCallError AFTER the callback ran, discarding its result.
+        # Regression: bool/float/huge-int/None field values must not make
+        # shadow bookkeeping discard the callback result after it ran.
         for bad_value in (True, 75600.0, 2 ** 70, None):
             _, task = self.make_task()
             candidate, _ = self.approve(task)
@@ -374,8 +375,8 @@ class ShadowObserveTest(Helpers, unittest.TestCase):
         self.assertIs(extract("x" * 100), result)
 
     def test_defect_policy_mutation_must_not_enable_retention(self):
-        # retain_observed is read live from the caller's Policy object, so
-        # mutating it after Engine creation silently enables raw retention.
+        # Regression: mutating the caller's Policy after Engine creation
+        # must not silently enable raw retention (Engine snapshots it).
         policy = Policy(mode="observe", retain_observed=False)
         _, task = self.make_task(policy)
         @task.optimize
@@ -396,13 +397,13 @@ class GoldGateTest(Helpers, unittest.TestCase):
         self.assertEqual(candidate.rules, 1)
         self.assertEqual(candidate.support, 3)
         self.assertEqual(len(candidate.digest), 64)
-        report = task.evaluate(candidate, gold(299))
+        report = task.evaluate(candidate, gold(299), label_source="gold")
         self.assertEqual((report.total, report.accepted_correct,
                           report.accepted_incorrect, report.abstained), (299, 299, 0, 0))
         self.assertEqual(report.candidate_id, candidate.id)
         self.assertTrue(report.meets_default_policy)
         self.assertLess(report.error_upper_bound_95, 0.01)  # 1% budget at 299/0
-        report298 = task.evaluate(candidate, gold(298))
+        report298 = task.evaluate(candidate, gold(298), label_source="gold")
         self.assertFalse(report298.meets_default_policy)
         self.assertGreater(report298.error_upper_bound_95, 0.01)
 
@@ -411,7 +412,7 @@ class GoldGateTest(Helpers, unittest.TestCase):
         candidate = task.fit(train())
         holdout = gold(299) + [(f"junk-{i}", {"invoice_id": "X", "amount_paise": 1})
                                for i in range(50)]
-        report = task.evaluate(candidate, holdout)
+        report = task.evaluate(candidate, holdout, label_source="gold")
         self.assertEqual((report.accepted_correct, report.abstained), (299, 50))
         task.approve(candidate, report)  # abstention is not a false accept
 
@@ -419,7 +420,8 @@ class GoldGateTest(Helpers, unittest.TestCase):
         _, task = self.make_task()
         candidate = task.fit(train())
         report = task.evaluate(candidate, gold(298) + [("junk", {"invoice_id": "X",
-                                                                  "amount_paise": 1})])
+                                                                  "amount_paise": 1})],
+                               label_source="gold")
         self.assertEqual(report.accepted_correct, 298)
         with self.assertRaises(ZeroCallError):
             task.approve(candidate, report)
@@ -430,7 +432,7 @@ class GoldGateTest(Helpers, unittest.TestCase):
         holdout = gold(299)
         text, _ = holdout[0]
         holdout[0] = (text, {"invoice_id": "WRONG", "amount_paise": 10000})
-        report = task.evaluate(candidate, holdout)
+        report = task.evaluate(candidate, holdout, label_source="gold")
         self.assertEqual(report.accepted_incorrect, 1)
         self.assertFalse(report.meets_default_policy)
         with self.assertRaises(ZeroCallError):
@@ -442,11 +444,11 @@ class GoldGateTest(Helpers, unittest.TestCase):
         _, task = self.make_task()
         candidate = task.fit(train())
         with self.assertRaises(ZeroCallError):  # training input leaked into holdout
-            task.evaluate(candidate, [train()[0]] + gold(298))
+            task.evaluate(candidate, [train()[0]] + gold(298), label_source="gold")
         with self.assertRaises(ZeroCallError):  # duplicates are not independent
-            task.evaluate(candidate, [ex(9000)] * 299)
+            task.evaluate(candidate, [ex(9000)] * 299, label_source="gold")
         with self.assertRaises(ZeroCallError):  # empty holdout
-            task.evaluate(candidate, [])
+            task.evaluate(candidate, [], label_source="gold")
 
     def test_teacher_can_propose_but_gold_must_approve(self):
         _, task = self.make_task()
@@ -461,7 +463,7 @@ class GoldGateTest(Helpers, unittest.TestCase):
     def test_report_bound_to_candidate_and_task(self):
         _, task = self.make_task()
         candidate = task.fit(train())
-        report = task.evaluate(candidate, gold(299))
+        report = task.evaluate(candidate, gold(299), label_source="gold")
 
         def alt(i, amt):
             return (f"Invoice INV-{i} total {amt} paise\n",
@@ -473,18 +475,19 @@ class GoldGateTest(Helpers, unittest.TestCase):
 
         _, foreign = self.make_task(namespace="other-tenant")
         with self.assertRaises(ZeroCallError):  # candidate unknown to this task
-            foreign.evaluate(candidate, gold(299))
+            foreign.evaluate(candidate, gold(299), label_source="gold")
         with self.assertRaises(ZeroCallError):
             foreign.approve(candidate, report)
         with self.assertRaises(ZeroCallError):
             foreign.export(candidate)
 
     def test_defect_garbage_candidate_report_typed_error(self):
-        # Currently leaks AttributeError instead of ZeroCallError.
+        # Regression: garbage candidate/report must raise ZeroCallError,
+        # not leak AttributeError.
         _, task = self.make_task()
         candidate, report = self.approve(task)
         with self.assertRaises(ZeroCallError):
-            task.evaluate(object(), gold(3))
+            task.evaluate(object(), gold(3), label_source="gold")
         with self.assertRaises(ZeroCallError):
             task.approve(candidate, object())
 
@@ -539,8 +542,7 @@ class FitValidationTest(Helpers, unittest.TestCase):
         self.assertEqual(task3.propose(train()).support, 3)
 
     def test_defect_empty_schema_rejected_at_construction(self):
-        # Schema({}) and a task using it are currently accepted; fit then
-        # fails with a misleading message. Empty schema should fail fast.
+        # Empty schema must fail fast at construction.
         with self.assertRaises(ZeroCallError):
             self.make_task(schema=Schema({}))
 
@@ -620,7 +622,8 @@ class FailClosedTest(Helpers, unittest.TestCase):
         engine = Engine(policy=Policy(mode="off", max_input_bytes=len(hit.encode())))
         task = engine.task(namespace="s", name="t", schema=Schema(SCHEMA))
         candidate = task.fit([short(1001, 45000), short(1002, 66000), short(1003, 12000)])
-        report = task.evaluate(candidate, [short(9000 + i, 10000 + i) for i in range(299)])
+        report = task.evaluate(candidate, [short(9000 + i, 10000 + i) for i in range(299)],
+                              label_source="gold")
         task.approve(candidate, report)
         task.set_mode("serve")
         self.assertEqual(task.decide(hit)["kind"], "hit")  # at limit: allowed
@@ -766,27 +769,132 @@ class ConcurrencyTest(Helpers, unittest.TestCase):
 
 
 class SdkDefectTest(Helpers, unittest.TestCase):
-    """Known SDK defects, encoded as expected failures (constitution behaviour)."""
+    """Regression tests for SDK defects fixed in 084e0aa."""
 
     def test_defect_bool_max_input_bytes_rejected(self):
-        # Policy(max_input_bytes=True) is currently accepted (bool == 1 byte).
+        # Policy(max_input_bytes=True) must be rejected (bool is not int).
         with self.assertRaises(ZeroCallError):
             Engine(policy=Policy(max_input_bytes=True))
 
     def test_defect_engine_policy_errors_are_typed(self):
-        # Currently raw ValueError (0) / OverflowError (negative) leak from
-        # Engine construction instead of ZeroCallError.
+        # Engine construction errors must be typed ZeroCallError.
         for bad in (0, -1):
             with self.assertRaises(ZeroCallError, msg=repr(bad)):
                 Engine(policy=Policy(max_input_bytes=bad))
 
     def test_defect_decide_and_import_non_text_typed_error(self):
-        # Currently PyO3 TypeError leaks instead of ZeroCallError.
+        # Non-text decide/import must raise ZeroCallError, not PyO3 TypeError.
         _, task = self.make_task()
         with self.assertRaises(ZeroCallError):
             task.decide(123)
         with self.assertRaises(ZeroCallError):
             task.import_artifact(b"bytes-artifact")
+
+
+class LabelProvenanceDxTest(Helpers, unittest.TestCase):
+    """ADR-010: unlabeled data must never silently become gold."""
+
+    def test_fit_defaults_to_teacher_least_privilege(self):
+        _, task = self.make_task()
+        candidate = task.fit(train())
+        self.assertEqual(candidate.label_source, "teacher")
+        self.assertIn("label_source='teacher'", repr(candidate))
+        # Teacher-fit candidate still approves on explicit gold evaluation:
+        # fit provenance alone never grants or blocks serving.
+        report = task.evaluate(candidate, gold(299), label_source="gold")
+        self.assertEqual(report.label_source, "gold")
+        task.approve(candidate, report)
+        task.set_mode("serve")
+        self.assertEqual(task.decide(HIT_INPUT)["kind"], "hit")
+
+    def test_fit_gold_must_be_asserted_explicitly(self):
+        _, task = self.make_task()
+        self.assertEqual(task.fit(train(), label_source="gold").label_source, "gold")
+        _, task2 = self.make_task()
+        self.assertEqual(task2.propose(train()).label_source, "teacher")
+
+    def test_evaluate_requires_explicit_label_source(self):
+        _, task = self.make_task()
+        candidate = task.fit(train())
+        with self.assertRaises(ZeroCallError) as ctx:
+            task.evaluate(candidate, gold(299))  # no silent gold default
+        message = str(ctx.exception)
+        self.assertIn('label_source="gold"', message)
+        self.assertIn('label_source="teacher"', message)
+        self.assertIn("never silently treated as gold", message)
+        with self.assertRaises(TypeError):  # keyword-only: positional assertion refused
+            task.evaluate(candidate, gold(299), "gold")
+
+    def test_evaluate_teacher_report_cannot_approve(self):
+        _, task = self.make_task()
+        candidate = task.fit(train(), label_source="gold")
+        report = task.evaluate(candidate, gold(299), label_source="teacher")
+        self.assertEqual(report.label_source, "teacher")
+        self.assertFalse(report.meets_default_policy)
+        self.assertIn("label_source='teacher'", repr(report))
+        with self.assertRaises(ZeroCallError) as ctx:
+            task.approve(candidate, report)
+        self.assertIn("teacher", str(ctx.exception))
+        task.set_mode("serve")
+        self.assertEqual(task.decide(HIT_INPUT)["kind"], "miss")  # nothing promoted
+
+    def test_invalid_label_source_guiding_error(self):
+        _, task = self.make_task()
+        candidate = task.fit(train())
+        for bad in ("GOLD", "human", "", None, True, 1):
+            with self.assertRaises(ZeroCallError, msg=repr(bad)):
+                task.fit(train(), label_source=bad)
+            with self.assertRaises(ZeroCallError, msg=repr(bad)):
+                task.evaluate(candidate, gold(3), label_source=bad)
+
+    def test_imported_candidate_provenance_unknown_until_gold(self):
+        _, task = self.make_task()
+        candidate, _ = self.approve(task)
+        _, task2 = self.make_task()
+        imported = task2.import_artifact(task.export(candidate))
+        self.assertIsNone(imported.label_source)
+
+    def test_dx_repr_and_helpful_errors(self):
+        engine, task = self.make_task()
+        self.assertIn("mode='off'", repr(task))
+        self.assertIn("retain_observed=False", repr(engine))
+        self.assertIn("Policy(mode='off'", repr(Policy()))
+        with self.assertRaises(ZeroCallError):
+            Engine(policy=object())
+        with self.assertRaises(ZeroCallError):
+            Schema("invoice_id")
+        with self.assertRaises(ZeroCallError):
+            task.fit("not-examples")
+        with self.assertRaises(ZeroCallError):
+            task.evaluate(task.fit(train()), {"input": "x"}, label_source="gold")
+        with self.assertRaises(ZeroCallError):
+            task.optimize(123)
+        with self.assertRaises(ZeroCallError) as ctx:
+            task.set_mode("bogus")
+        self.assertIn("off, observe, shadow, serve", str(ctx.exception))
+
+    def test_task_context_manager_clears_on_exit(self):
+        engine = Engine(policy=Policy(mode="off"))
+        with engine.task(namespace="n", name="t", schema=Schema(SCHEMA)) as task:
+            self.approve(task)
+            task.set_mode("serve")
+            self.assertEqual(task.decide(HIT_INPUT)["kind"], "hit")
+        # After exit the handle fails closed: miss, callback exactly once.
+        self.assertEqual(task.decide(HIT_INPUT)["kind"], "miss")
+        calls = []
+        @task.optimize
+        def extract(text):
+            calls.append(text)
+            return {"invoice_id": "FALLBACK", "amount_paise": -1}
+        self.assertEqual(extract(HIT_INPUT)["invoice_id"], "FALLBACK")
+        self.assertEqual(len(calls), 1)
+
+    def test_task_context_manager_propagates_exceptions(self):
+        engine = Engine(policy=Policy(mode="off"))
+        with self.assertRaises(RuntimeError):
+            with engine.task(namespace="n", name="t", schema=Schema(SCHEMA)):
+                raise RuntimeError("boom")
+
 
 
 if __name__ == "__main__":
