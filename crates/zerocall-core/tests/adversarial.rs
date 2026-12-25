@@ -1,0 +1,2070 @@
+//! Adversarial / property / concurrency tests for ZeroCall core.
+//!
+//! Deterministic (seeded xorshift, no new deps). Core invariants under test:
+//!  - unseen in-format values hit with EXACT values;
+//!  - any hit, on any fuzzed input, reconstructs the input byte-for-byte
+//!    (fail-closed: no normalization, no partial match, no injection);
+//!  - mutations (prefix/suffix/delimiter/CRLF/NUL/unicode/overflow/leading
+//!    zeros) miss; scope isolation; conflict abstention; approval evidence
+//!    boundaries; tampered/recomputed-digest imports stay inactive;
+//!  - concurrent decide/disable/rollback/mode-toggle never yields a torn
+//!    or wrong hit, and stats account for every decision.
+
+use std::sync::Arc;
+use zerocall_core::dsl::{Rule, Segment, candidate_digest};
+use zerocall_core::types::*;
+use zerocall_core::vm::execute_rules;
+use zerocall_core::{Engine, Limits, Policy};
+
+// ---------- deterministic RNG (xorshift64*) ----------
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Rng(seed | 1)
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+        &xs[self.below(xs.len())]
+    }
+}
+
+// ---------- fixtures (invoice format) ----------
+fn scope() -> Scope {
+    Scope {
+        namespace: "billing".into(),
+        name: "extract_invoice".into(),
+        version: "1".into(),
+        schema_version: "1".into(),
+        policy_revision: "1".into(),
+    }
+}
+fn schema() -> Schema {
+    Schema::new(vec![
+        ("invoice_id".into(), FieldType::String),
+        ("amount_paise".into(), FieldType::Int),
+    ])
+    .unwrap()
+}
+fn fmt_input(id: &str, amt: i64) -> String {
+    format!("Invoice: {id}\nAmount paise: {amt}\n")
+}
+fn out(id: &str, amt: i64) -> Output {
+    [
+        ("invoice_id".to_string(), Value::String(id.into())),
+        ("amount_paise".to_string(), Value::Int(amt)),
+    ]
+    .into_iter()
+    .collect()
+}
+fn ex(id: &str, amt: i64) -> Example {
+    Example {
+        input: fmt_input(id, amt),
+        output: out(id, amt),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    }
+}
+fn train() -> Vec<Example> {
+    vec![
+        ex("INV-1001", 45000),
+        ex("INV-1002", 66000),
+        ex("INV-1003", 12000),
+    ]
+}
+fn holdout(n: usize) -> Vec<Example> {
+    (0..n)
+        .map(|i| ex(&format!("INV-{}", 9000 + i), 1000 + i as i64))
+        .collect()
+}
+/// Engine with the invoice candidate approved and serving. Returns (engine, candidate_id).
+fn approved_engine() -> (Engine, String) {
+    approved_engine_policy(Policy::default())
+}
+fn approved_engine_policy(policy: Policy) -> (Engine, String) {
+    let e = Engine::new(policy).unwrap();
+    e.register_task(scope(), schema()).unwrap();
+    let c = e.fit(&scope(), &train()).unwrap();
+    let r = e.evaluate(&scope(), &c.id, &holdout(299)).unwrap();
+    assert!(r.meets_default_policy, "{r:?}");
+    e.approve(&scope(), &c.id, &r.id).unwrap();
+    e.set_mode(&scope(), Mode::Serve).unwrap();
+    (e, c.id)
+}
+fn fresh_engine() -> Engine {
+    let e = Engine::new(Policy::default()).unwrap();
+    e.register_task(scope(), schema()).unwrap();
+    e
+}
+fn miss_reason(d: &Decision) -> &str {
+    match d {
+        Decision::Miss { reason } => reason,
+        h => panic!("expected miss, got {h:?}"),
+    }
+}
+fn assert_hit_exact(e: &Engine, s: &Scope, id: &str, amt: i64) {
+    match e.decide(s, &fmt_input(id, amt)) {
+        Decision::Hit { value, .. } => assert_eq!(value, out(id, amt), "id={id} amt={amt}"),
+        d => panic!("expected hit id={id} amt={amt}, got {d:?}"),
+    }
+}
+fn assert_miss(e: &Engine, input: &str) {
+    let d = e.decide(&scope(), input);
+    assert!(!d.is_hit(), "should miss: {input:?}, got {d:?}");
+}
+
+// ---------- property: random unseen values hit exactly ----------
+#[test]
+fn prop_random_unseen_values_hit_exactly() {
+    let (e, _) = approved_engine();
+    let mut rng = Rng::new(0xC0FF_EE00_1234_5678);
+    const ID_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+    for i in 0..2000 {
+        let len = 1 + rng.below(48);
+        let id: String = (0..len)
+            .map(|_| ID_CHARS[rng.below(ID_CHARS.len())] as char)
+            .collect();
+        // Mix full-range i64, small, and near-boundary amounts.
+        let amt = match i % 4 {
+            0 => rng.next() as i64,
+            1 => (rng.below(200_001) as i64) - 100_000,
+            2 => i64::MAX - rng.below(1000) as i64,
+            _ => i64::MIN + rng.below(1000) as i64,
+        };
+        assert_hit_exact(&e, &scope(), &id, amt);
+    }
+    // Deterministic edge cross-product: ids that look like numbers / amounts /
+    // delimiters, amounts at every interesting boundary.
+    let ids = [
+        "0",
+        "007",
+        "-5",
+        ".",
+        "-",
+        "_",
+        "..",
+        "a.b_c-d",
+        "INV-9223372036854775807",
+        "12345",
+        "Z",
+        "a".repeat(64).leak() as &str,
+    ];
+    let amts = [
+        0i64,
+        1,
+        -1,
+        9,
+        10,
+        -10,
+        99,
+        -99,
+        i64::MAX,
+        i64::MIN,
+        i64::MAX - 1,
+        i64::MIN + 1,
+        1_000_000_000_000,
+        -1_000_000_000_000,
+    ];
+    for id in ids {
+        for amt in amts {
+            assert_hit_exact(&e, &scope(), id, amt);
+        }
+    }
+}
+
+// ---------- property: any hit reconstructs the input exactly ----------
+#[test]
+fn prop_hit_implies_exact_reconstruction_under_fuzz() {
+    let (e, _) = approved_engine();
+    let mut rng = Rng::new(0xDEAD_BEEF_0000_0001);
+    // Fragment alphabet biased toward near-miss inputs: real literals, partial
+    // literals, token chars, delimiters, control/unicode troublemakers.
+    let frags: &[&str] = &[
+        "Invoice: ",
+        "Invoice:",
+        "invoice: ",
+        "Amount paise: ",
+        "Amount paise:",
+        "\n",
+        "\r\n",
+        "\r",
+        " ",
+        "  ",
+        "\t",
+        "INV-",
+        "INV",
+        "0",
+        "7",
+        "007",
+        "-",
+        "-5",
+        "100",
+        "abc",
+        ".",
+        "_",
+        "/",
+        ":",
+        ";",
+        "\0",
+        "é",
+        "５",
+        "\u{2212}",
+        "\u{feff}",
+        "\u{200b}",
+        "💸",
+        "+",
+        "e3",
+        "0x",
+        "9223372036854775808",
+        "Amount",
+        "paise",
+        "Invoice",
+        "=",
+        "\"",
+        "'",
+        "\\",
+        "(",
+        ")",
+        "\u{00a0}",
+    ];
+    let mut hits = 0usize;
+    for _ in 0..20_000 {
+        let n = rng.below(9);
+        let mut input = String::new();
+        for _ in 0..n {
+            input.push_str(rng.pick(frags));
+        }
+        // Occasionally start from a valid input and corrupt one fragment in,
+        // to reach the neighbourhood where a buggy matcher might still hit.
+        if rng.below(3) == 0 {
+            let id = format!("INV-{}", rng.below(100_000));
+            let amt = rng.below(200_000) as i64 - 100_000;
+            input = fmt_input(&id, amt);
+            let pos = rng.below(input.len() + 1);
+            let frag = *rng.pick(frags);
+            // Insert at a char boundary.
+            let mut p = pos.min(input.len());
+            while p > 0 && !input.is_char_boundary(p) {
+                p -= 1;
+            }
+            input.insert_str(p, frag);
+        }
+        if let Decision::Hit {
+            value,
+            generation,
+            rule_id,
+        } = e.decide(&scope(), &input)
+        {
+            hits += 1;
+            assert_eq!(generation, 1);
+            assert!(!rule_id.is_empty());
+            let (Value::String(id), Value::Int(amt)) =
+                (&value["invoice_id"], &value["amount_paise"])
+            else {
+                panic!("hit with wrong-typed output: {value:?} for {input:?}");
+            };
+            // THE invariant: a hit must be an exact, canonical parse.
+            assert_eq!(
+                fmt_input(id, *amt),
+                input,
+                "hit does not reconstruct input exactly"
+            );
+            assert_eq!(value.len(), 2);
+        }
+    }
+    // Sanity: fuzz must not be vacuous in the miss direction either — the
+    // overwhelming majority of fuzzed inputs miss.
+    assert!(hits < 1000, "suspiciously many fuzz hits: {hits}");
+}
+
+// ---------- mutations miss (table) ----------
+#[test]
+fn mutated_inputs_miss_table() {
+    let (e, _) = approved_engine();
+    let valid = fmt_input("INV-1", 100);
+    assert!(e.decide(&scope(), &valid).is_hit());
+    let bad: Vec<String> = vec![
+        // prefix / suffix injection
+        format!(" {valid}"),
+        format!("x{valid}"),
+        format!("\n{valid}"),
+        format!("\u{feff}{valid}"),
+        format!("{valid} "),
+        format!("{valid}\n"),
+        format!("{valid}Extra"),
+        format!("{valid}{valid}"),
+        format!("{valid}\0"),
+        format!("\0{valid}"),
+        // CRLF / CR / tab / NBSP / double-space: no normalization
+        "Invoice: INV-1\r\nAmount paise: 100\r\n".into(),
+        "Invoice: INV-1\rAmount paise: 100\r".into(),
+        "Invoice:\tINV-1\nAmount paise: 100\n".into(),
+        "Invoice:  INV-1\nAmount paise: 100\n".into(),
+        "Invoice: INV-1\nAmount paise:  100\n".into(),
+        "Invoice:\u{00a0}INV-1\nAmount paise: 100\n".into(),
+        "Invoice: INV-1\nAmount paise:\u{00a0}100\n".into(),
+        // label tampering / case / punctuation
+        "invoice: INV-1\nAmount paise: 100\n".into(),
+        "INVOICE: INV-1\nAmount paise: 100\n".into(),
+        "Invoice; INV-1\nAmount paise: 100\n".into(),
+        "Invoice INV-1\nAmount paise: 100\n".into(),
+        "Invoice:INV-1\nAmount paise: 100\n".into(),
+        "Invoice: INV-1\namount paise: 100\n".into(),
+        "Invoice: INV-1\nAmount Paise: 100\n".into(),
+        "Invoice: INV-1\nAmount paise : 100\n".into(),
+        "Invoice: INV-1\nAmount paise:100\n".into(),
+        "Invoice: INV-1\nTotal paise: 100\n".into(),
+        // delimiter / field injection
+        "Invoice: EVIL\nAmount paise: 999\nAmount paise: 1\n".into(),
+        "Invoice: INV-1\nAmount paise: 1\nInvoice: INV-2\nAmount paise: 2\n".into(),
+        "Invoice: INV-1\nInvoice: INV-2\nAmount paise: 2\n".into(),
+        "Amount paise: 100\nInvoice: INV-1\n".into(), // swapped order
+        "Invoice: INV-1 Amount paise: 100\n".into(),  // newline -> space
+        // empty captures / missing pieces
+        "Invoice: \nAmount paise: 100\n".into(),
+        "Invoice: INV-1\nAmount paise: \n".into(),
+        "Invoice: INV-1\nAmount paise: 100".into(), // no trailing newline
+        "Invoice: INV-1\n".into(),
+        "".into(),
+        " ".into(),
+        "\n".into(),
+        "\0".into(),
+        // id charset violations
+        "Invoice: INV 1\nAmount paise: 100\n".into(),
+        "Invoice: INV/1\nAmount paise: 100\n".into(),
+        "Invoice: INV:1\nAmount paise: 100\n".into(),
+        "Invoice: INV;1\nAmount paise: 100\n".into(),
+        "Invoice: INV,1\nAmount paise: 100\n".into(),
+        "Invoice: \"INV-1\"\nAmount paise: 100\n".into(),
+        "Invoice: INV\\1\nAmount paise: 100\n".into(),
+        "Invoice: INV(1)\nAmount paise: 100\n".into(),
+        "Invoice: INV-1\u{200b}\nAmount paise: 100\n".into(), // zero-width space
+        "Invoice: INV-\u{202e}1\nAmount paise: 100\n".into(), // RTL override
+        "Invoice: INV-é\nAmount paise: 100\n".into(),
+        "Invoice: 💸\nAmount paise: 100\n".into(),
+        "Invoice: INV-1\0\nAmount paise: 100\n".into(),
+        // amount format violations
+        "Invoice: INV-1\nAmount paise: +100\n".into(),
+        "Invoice: INV-1\nAmount paise: 100.0\n".into(),
+        "Invoice: INV-1\nAmount paise: 1e3\n".into(),
+        "Invoice: INV-1\nAmount paise: 0x10\n".into(),
+        "Invoice: INV-1\nAmount paise: 1_000\n".into(),
+        "Invoice: INV-1\nAmount paise: --5\n".into(),
+        "Invoice: INV-1\nAmount paise: -\n".into(),
+        "Invoice: INV-1\nAmount paise: 5-\n".into(),
+        "Invoice: INV-1\nAmount paise: 100 \n".into(),
+        "Invoice: INV-1\nAmount paise: \u{2212}100\n".into(), // unicode minus
+        "Invoice: INV-1\nAmount paise: １００\n".into(),      // fullwidth digits
+        "Invoice: INV-1\nAmount paise: ١٠٠\n".into(),         // Arabic-Indic digits
+        "Invoice: INV-1\nAmount paise: 100\0\n".into(),
+        // leading zeros / negative zero
+        "Invoice: INV-1\nAmount paise: 00\n".into(),
+        "Invoice: INV-1\nAmount paise: 01\n".into(),
+        "Invoice: INV-1\nAmount paise: 000100\n".into(),
+        "Invoice: INV-1\nAmount paise: -0\n".into(),
+        "Invoice: INV-1\nAmount paise: -01\n".into(),
+        // overflow (i64::MAX+1, i64::MIN-1, far beyond)
+        "Invoice: INV-1\nAmount paise: 9223372036854775808\n".into(),
+        "Invoice: INV-1\nAmount paise: -9223372036854775809\n".into(),
+        "Invoice: INV-1\nAmount paise: 99999999999999999999\n".into(),
+        format!("Invoice: INV-1\nAmount paise: {}\n", "9".repeat(100)),
+        format!("Invoice: INV-1\nAmount paise: -{}\n", "9".repeat(100)),
+    ];
+    for b in &bad {
+        assert_miss(&e, b);
+    }
+    // ...while the canonical neighbours of those mutations DO hit exactly.
+    assert_hit_exact(&e, &scope(), "INV-1", 0);
+    assert_hit_exact(&e, &scope(), "INV-1", -100);
+    assert_hit_exact(&e, &scope(), "INV-1", i64::MAX);
+    assert_hit_exact(&e, &scope(), "INV-1", i64::MIN);
+}
+
+#[test]
+fn every_proper_prefix_misses_and_extensions_miss() {
+    let (e, _) = approved_engine();
+    let valid = fmt_input("INV-4242", 31337);
+    for i in 0..valid.len() {
+        assert_miss(&e, &valid[..i]);
+    }
+    // Any extension, even a single token char or newline, breaks the match.
+    for suffix in [
+        "a",
+        "0",
+        "-",
+        ".",
+        "_",
+        "\n",
+        " ",
+        "\r\n",
+        "\0",
+        "é",
+        "Amount paise: 1\n",
+    ] {
+        assert_miss(&e, &format!("{valid}{suffix}"));
+        assert_miss(&e, &format!("{suffix}{valid}"));
+    }
+    // Deleting any single byte of a LITERAL region misses. (Deleting from a
+    // capture yields a different valid value — covered by reconstruction.)
+    let lit_ranges = [(0, 9), (17, 31)]; // "Invoice: " and "\nAmount paise: "
+    for (a, b) in lit_ranges {
+        for i in a..b {
+            let mut m = valid.clone();
+            m.remove(i);
+            assert_miss(&e, &m);
+        }
+    }
+}
+
+#[test]
+fn string_capture_charset_boundaries() {
+    let (e, _) = approved_engine();
+    // Every token-charset char is accepted inside the id, exactly.
+    for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-".chars() {
+        assert_hit_exact(&e, &scope(), &format!("A{c}B"), 7);
+    }
+    // Every other ASCII punctuation / whitespace inside the id misses.
+    for c in "/:;,\"'\\()[]{}<>|@#$%^&*+=~`!? \t".chars() {
+        assert_miss(&e, &format!("Invoice: A{c}B\nAmount paise: 7\n"));
+    }
+}
+
+#[test]
+fn int_boundaries_exact() {
+    let (e, _) = approved_engine();
+    for amt in [i64::MAX, i64::MIN, 0, -1, 1] {
+        assert_hit_exact(&e, &scope(), "INV-9", amt);
+    }
+    for txt in [
+        "9223372036854775808",  // MAX+1
+        "-9223372036854775809", // MIN-1
+        "18446744073709551615", // u64::MAX
+        "-0",
+        "+0",
+        "00",
+        "-00",
+    ] {
+        assert_miss(&e, &format!("Invoice: INV-9\nAmount paise: {txt}\n"));
+    }
+}
+
+// ---------- size boundaries: capture, input, artifact ----------
+#[test]
+fn capture_and_input_size_boundaries() {
+    let (e, _) = approved_engine();
+    // Capture cap is 4096 bytes: exactly at cap hits, one over misses.
+    assert_hit_exact(&e, &scope(), &"A".repeat(4096), 1);
+    let over = fmt_input(&"A".repeat(4097), 1);
+    assert_eq!(miss_reason(&e.decide(&scope(), &over)), "no_rule_match");
+    // Input cap is 65536 bytes (default policy). Overhead around the id with
+    // amt=1 is 26 bytes. Exactly at cap: processed (misses on capture cap,
+    // NOT input limit). One over: input_over_limit, before any matching.
+    let at_cap = fmt_input(&"A".repeat(65_536 - 26), 1);
+    assert_eq!(at_cap.len(), 65_536);
+    assert_eq!(miss_reason(&e.decide(&scope(), &at_cap)), "no_rule_match");
+    let over_cap = fmt_input(&"A".repeat(65_537 - 26), 1);
+    assert_eq!(over_cap.len(), 65_537);
+    assert_eq!(
+        miss_reason(&e.decide(&scope(), &over_cap)),
+        "input_over_limit"
+    );
+    // A megabyte of garbage is rejected by length, not scanned into a hit.
+    let huge = "A".repeat(1_000_000);
+    assert_eq!(miss_reason(&e.decide(&scope(), &huge)), "input_over_limit");
+    // Oversized valid-format input under a small custom policy: exact
+    // boundary hits, one byte over is input_over_limit even though the
+    // rule would otherwise match.
+    let policy = Policy {
+        limits: Limits {
+            max_input_bytes: 64,
+            ..Limits::default()
+        },
+        ..Policy::default()
+    };
+    let (e2, _) = approved_engine_policy(policy);
+    let id38 = "B".repeat(38); // 38 + 26 overhead = 64
+    assert_eq!(fmt_input(&id38, 1).len(), 64);
+    assert_hit_exact(&e2, &scope(), &id38, 1);
+    let id39 = "B".repeat(39);
+    assert_eq!(
+        miss_reason(&e2.decide(&scope(), &fmt_input(&id39, 1))),
+        "input_over_limit"
+    );
+}
+
+// ---------- scope isolation ----------
+#[test]
+fn scope_isolation_each_field_and_tenant_values() {
+    let (e, cand_a) = approved_engine();
+    // Varying ANY single scope field is a different (unknown) task.
+    let variants = [
+        Scope {
+            namespace: "other".into(),
+            ..scope()
+        },
+        Scope {
+            name: "other_task".into(),
+            ..scope()
+        },
+        Scope {
+            version: "2".into(),
+            ..scope()
+        },
+        Scope {
+            schema_version: "2".into(),
+            ..scope()
+        },
+        Scope {
+            policy_revision: "2".into(),
+            ..scope()
+        },
+        Scope {
+            namespace: "Billing".into(),
+            ..scope()
+        }, // case-sensitive
+        Scope {
+            namespace: "billing ".into(),
+            ..scope()
+        },
+    ];
+    for v in &variants {
+        assert_eq!(
+            miss_reason(&e.decide(v, &fmt_input("INV-1", 1))),
+            "unknown_task",
+            "scope {v:?} must not reach billing task"
+        );
+        assert!(e.stats(v).is_err());
+        assert!(e.export_candidate(v, &cand_a).is_err());
+        assert!(e.evaluate(v, &cand_a, &holdout(3)).is_err());
+    }
+    // Second tenant, same schema, DIFFERENT layout, approved in same engine.
+    let scope_b = Scope {
+        namespace: "other-tenant".into(),
+        ..scope()
+    };
+    e.register_task(scope_b.clone(), schema()).unwrap();
+    let fmt_b = |id: &str, amt: i64| format!("Other: {id}\nAmount paise: {amt}\n");
+    let mk_b = |id: &str, amt: i64| Example {
+        input: fmt_b(id, amt),
+        output: out(id, amt),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    };
+    let train_b = vec![
+        mk_b("INV-2001", 11000),
+        mk_b("INV-2002", 22000),
+        mk_b("INV-2003", 33000),
+    ];
+    let cb = e.fit(&scope_b, &train_b).unwrap();
+    let hold_b: Vec<Example> = (0..299)
+        .map(|i| mk_b(&format!("INV-{}", 7000 + i), 2000 + i as i64))
+        .collect();
+    let rb = e.evaluate(&scope_b, &cb.id, &hold_b).unwrap();
+    e.approve(&scope_b, &cb.id, &rb.id).unwrap();
+    e.set_mode(&scope_b, Mode::Serve).unwrap();
+    // Each tenant serves only its own layout.
+    assert!(e.decide(&scope(), &fmt_input("INV-5", 5)).is_hit());
+    assert!(!e.decide(&scope(), &fmt_b("INV-5", 5)).is_hit());
+    assert!(e.decide(&scope_b, &fmt_b("INV-5", 5)).is_hit());
+    assert!(!e.decide(&scope_b, &fmt_input("INV-5", 5)).is_hit());
+    // Disabling one tenant does not affect the other.
+    e.disable(&scope()).unwrap();
+    assert!(!e.decide(&scope(), &fmt_input("INV-5", 5)).is_hit());
+    assert!(e.decide(&scope_b, &fmt_b("INV-5", 5)).is_hit());
+    // Cross-tenant approval binding: B's report cannot approve A's candidate.
+    assert!(e.approve(&scope(), &cand_a, &rb.id).is_err());
+}
+
+#[test]
+fn scope_and_schema_validation_adversarial() {
+    let e = Engine::new(Policy::default()).unwrap();
+    // Empty / NUL / over-128-byte components rejected in every position.
+    for bad in ["", "a\0b", &"x".repeat(129)] {
+        for s in [
+            Scope {
+                namespace: bad.into(),
+                ..scope()
+            },
+            Scope {
+                name: bad.into(),
+                ..scope()
+            },
+            Scope {
+                version: bad.into(),
+                ..scope()
+            },
+            Scope {
+                schema_version: bad.into(),
+                ..scope()
+            },
+            Scope {
+                policy_revision: bad.into(),
+                ..scope()
+            },
+        ] {
+            assert!(e.register_task(s.clone(), schema()).is_err(), "scope {s:?}");
+        }
+    }
+    // Exactly 128 bytes is allowed; unicode components are allowed.
+    let s128 = Scope {
+        namespace: "x".repeat(128),
+        ..scope()
+    };
+    e.register_task(s128, schema()).unwrap();
+    let s_uni = Scope {
+        namespace: "बिलिंग-💸".into(),
+        ..scope()
+    };
+    e.register_task(s_uni, schema()).unwrap();
+    // Delimiter-looking components cannot collide: ("a/b","c") != ("a","b/c").
+    let s1 = Scope {
+        namespace: "a/b".into(),
+        name: "c".into(),
+        ..scope()
+    };
+    let s2 = Scope {
+        namespace: "a".into(),
+        name: "b/c".into(),
+        ..scope()
+    };
+    e.register_task(s1.clone(), schema()).unwrap();
+    e.register_task(s2.clone(), schema()).unwrap();
+    e.set_mode(&s1, Mode::Serve).unwrap();
+    assert_eq!(e.mode(&s1).unwrap(), Mode::Serve);
+    assert_eq!(e.mode(&s2).unwrap(), Mode::Off);
+    // Schema field-name rules.
+    for bad_name in ["", "1abc", "Abc", "aB", "a-b", "a b", "a.b", "é", "aé"] {
+        assert!(
+            Schema::new(vec![(bad_name.into(), FieldType::String)]).is_err(),
+            "field name {bad_name:?}"
+        );
+    }
+    for ok_name in ["_a", "a", "a1_", "field_2"] {
+        assert!(Schema::new(vec![(ok_name.into(), FieldType::String)]).is_ok());
+    }
+    // Duplicate fields, empty schema, 17 fields rejected; 16 accepted.
+    assert!(
+        Schema::new(vec![
+            ("a".into(), FieldType::String),
+            ("a".into(), FieldType::Int),
+        ])
+        .is_err()
+    );
+    assert!(Schema::new(vec![]).is_err());
+    let f17: Vec<(String, FieldType)> = (0..17)
+        .map(|i| (format!("f{i}"), FieldType::String))
+        .collect();
+    assert!(Schema::new(f17).is_err());
+    let f16: Vec<(String, FieldType)> = (0..16)
+        .map(|i| (format!("f{i}"), FieldType::String))
+        .collect();
+    assert!(Schema::new(f16).is_ok());
+    // Re-register: same schema is idempotent and preserves the active rule;
+    // different schema errors and does not clobber serving.
+    let (e2, _) = approved_engine();
+    e2.register_task(scope(), schema()).unwrap();
+    assert_hit_exact(&e2, &scope(), "INV-1", 1);
+    let other_schema = Schema::new(vec![("invoice_id".into(), FieldType::String)]).unwrap();
+    assert!(e2.register_task(scope(), other_schema).is_err());
+    assert_hit_exact(&e2, &scope(), "INV-1", 1);
+}
+
+// ---------- conflicting rules abstain (end-to-end) ----------
+#[test]
+fn conflicting_rules_abstain_end_to_end() {
+    // Two layouts in ONE candidate that both match "K foo -5\n" with
+    // different outputs: layout1 captures b=-5; layout2 has literal " -"
+    // and captures b=5. The engine must abstain, never pick one.
+    let e = Engine::new(Policy::default()).unwrap();
+    let sch = Schema::new(vec![
+        ("a".into(), FieldType::String),
+        ("b".into(), FieldType::Int),
+    ])
+    .unwrap();
+    e.register_task(scope(), sch).unwrap();
+    let mk = |input: &str, a: &str, b: i64| Example {
+        input: input.into(),
+        output: [
+            ("a".to_string(), Value::String(a.into())),
+            ("b".to_string(), Value::Int(b)),
+        ]
+        .into_iter()
+        .collect(),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    };
+    let train = vec![
+        mk("K foo -5\n", "foo", -5),
+        mk("K bar -6\n", "bar", -6),
+        mk("K baz -8\n", "baz", -8),
+        mk("K qux -3\n", "qux", 3),
+        mk("K wip -4\n", "wip", 4),
+        mk("K zot -9\n", "zot", 9),
+    ];
+    let c = e.fit(&scope(), &train).unwrap();
+    assert_eq!(c.rules.len(), 2, "both layouts synthesized: {c:?}");
+    assert_eq!(c.support, 6);
+    // Holdout uses only unambiguous positive inputs (layout1 only).
+    let hold: Vec<Example> = (0..299)
+        .map(|i| {
+            mk(
+                &format!("K h{i} {}\n", 1000 + i),
+                &format!("h{i}"),
+                1000 + i as i64,
+            )
+        })
+        .collect();
+    let r = e.evaluate(&scope(), &c.id, &hold).unwrap();
+    assert_eq!(r.accepted_correct, 299);
+    e.approve(&scope(), &c.id, &r.id).unwrap();
+    e.set_mode(&scope(), Mode::Serve).unwrap();
+    // Ambiguous inputs abstain with the conflict reason, for any values.
+    let mut rng = Rng::new(42);
+    for _ in 0..200 {
+        let id: String = (0..5)
+            .map(|_| (b'a' + rng.below(26) as u8) as char)
+            .collect();
+        let amt = 1 + rng.below(9) as i64;
+        let d = e.decide(&scope(), &format!("K {id} -{amt}\n"));
+        assert_eq!(miss_reason(&d), "conflicting_rules", "id={id} amt={amt}");
+        // The unambiguous positive twin hits exactly.
+        match e.decide(&scope(), &format!("K {id} {amt}\n")) {
+            Decision::Hit { value, .. } => {
+                assert_eq!(value["a"], Value::String(id.clone()));
+                assert_eq!(value["b"], Value::Int(amt));
+            }
+            d => panic!("expected hit, got {d:?}"),
+        }
+    }
+    let st = e.stats(&scope()).unwrap();
+    assert_eq!(st.conflicts, 200);
+    assert_eq!(st.hits, 200);
+    assert_eq!(st.misses, 200);
+}
+
+#[test]
+fn vm_rule_set_semantics_agree_conflict_budget() {
+    let rule = |id: &str, field: &str| Rule {
+        id: id.into(),
+        grammar_version: 1,
+        segments: vec![
+            Segment::Literal { text: "A ".into() },
+            Segment::Capture {
+                field: field.into(),
+                ty: FieldType::String,
+                max_bytes: 64,
+            },
+            Segment::Literal { text: "\n".into() },
+        ],
+    };
+    let limits = Limits::default();
+    // Agreeing duplicates: deterministic winner (smallest rule id) in any order.
+    for rules in [
+        vec![rule("rule-b", "a"), rule("rule-a", "a")],
+        vec![rule("rule-a", "a"), rule("rule-b", "a")],
+    ] {
+        let (out, winner) = execute_rules(&rules, "A hello\n", &limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(winner, "rule-a");
+        assert_eq!(out["a"], Value::String("hello".into()));
+    }
+    // Conflicting outputs abstain in any order.
+    for rules in [
+        vec![rule("rule-1", "a"), rule("rule-2", "b")],
+        vec![rule("rule-2", "b"), rule("rule-1", "a")],
+    ] {
+        assert_eq!(
+            execute_rules(&rules, "A hello\n", &limits),
+            Err("conflicting_rules")
+        );
+    }
+    // Rule-attempt budget: 16 agreeing rules execute, 17 abstain (fail closed).
+    let r16: Vec<Rule> = (0..16)
+        .map(|i| rule(&format!("rule-{i:02}"), "a"))
+        .collect();
+    assert!(execute_rules(&r16, "A hello\n", &limits).unwrap().is_some());
+    let r17: Vec<Rule> = (0..17)
+        .map(|i| rule(&format!("rule-{i:02}"), "a"))
+        .collect();
+    assert_eq!(
+        execute_rules(&r17, "A hello\n", &limits),
+        Err("rule_attempt_budget")
+    );
+    // No rules / empty input: clean miss, no panic.
+    assert_eq!(execute_rules(&[], "A hello\n", &limits), Ok(None));
+    assert_eq!(execute_rules(&r16, "", &limits), Ok(None));
+    assert_eq!(execute_rules(&r16, "A hello\0\n", &limits), Ok(None));
+}
+
+// ---------- training: duplicates, contradiction, ambiguity ----------
+#[test]
+fn duplicate_training_does_not_create_support() {
+    let e = fresh_engine();
+    // 2 distinct inputs repeated 50x each: still insufficient.
+    let mut dup = Vec::new();
+    for _ in 0..50 {
+        dup.push(ex("INV-1", 1));
+        dup.push(ex("INV-2", 2));
+    }
+    assert!(e.fit(&scope(), &dup).is_err());
+    assert!(e.fit(&scope(), &[]).is_err());
+    assert!(e.fit(&scope(), &train()[..1]).is_err());
+    assert!(e.fit(&scope(), &train()[..2]).is_err());
+    // 3 distinct x10 duplicates: support counts distinct only.
+    let mut dup3 = Vec::new();
+    for _ in 0..10 {
+        dup3.extend(train());
+    }
+    let c = e.fit(&scope(), &dup3).unwrap();
+    assert_eq!(c.support, 3);
+    assert_eq!(c.rules.len(), 1);
+    // One contradictory label for a training input poisons the whole fit.
+    let mut contra = train();
+    contra.push(ex("INV-1001", 99999)); // same input as train[0]? no: input differs
+    contra.pop();
+    let mut bad = train()[0].clone();
+    bad.output.insert("amount_paise".into(), Value::Int(424242));
+    contra.push(bad);
+    assert!(e.fit(&scope(), &contra).is_err());
+    // Order invariance: shuffled training -> identical candidate identity.
+    let mut shuffled = train();
+    shuffled.reverse();
+    shuffled.rotate_left(1);
+    let c2 = e.fit(&scope(), &shuffled).unwrap();
+    let c3 = e.fit(&scope(), &train()).unwrap();
+    assert_eq!(c2.id, c3.id);
+    assert_eq!(c2.digest, c3.digest);
+    assert_eq!(c2.rules, c3.rules);
+    // A minority layout with <3 support is dropped, not half-learned.
+    let mut mixed = train();
+    for (id, amt) in [("INV-3001", 10), ("INV-3002", 20)] {
+        mixed.push(Example {
+            input: format!("Other: {id}\nAmount paise: {amt}\n"),
+            output: out(id, amt),
+            label_source: LabelSource::Gold,
+            record_id: None,
+        });
+    }
+    let c4 = e.fit(&scope(), &mixed).unwrap();
+    assert_eq!(c4.rules.len(), 1);
+    assert_eq!(c4.support, 3);
+}
+
+#[test]
+fn training_ambiguity_and_bad_labels_rejected() {
+    let fit_err = |examples: Vec<Example>| {
+        let e = fresh_engine();
+        assert!(e.fit(&scope(), &examples).is_err(), "{examples:?}");
+    };
+    // Value repr occurs twice in the input (id == literal word).
+    fit_err(vec![ex("Invoice", 5), ex("Invoice", 6), ex("Invoice", 7)]);
+    // Amount repr is a substring of the id (and of the amount field).
+    fit_err(vec![
+        ex("INV-100", 100),
+        ex("INV-200", 200),
+        ex("INV-300", 300),
+    ]);
+    // Non-token / unicode string outputs cannot be captured exactly.
+    fit_err(vec![ex("INV 1", 5), ex("INV 2", 6), ex("INV 3", 7)]);
+    fit_err(vec![ex("INV-é", 5), ex("INV-ü", 6), ex("INV-ß", 7)]);
+    fit_err(vec![ex("INV/1", 5), ex("INV/2", 6), ex("INV/3", 7)]);
+    // Output value absent from input.
+    let absent: Vec<Example> = (0..3)
+        .map(|i| Example {
+            input: fmt_input(&format!("INV-{i}"), 100 + i),
+            output: out(&format!("INV-{i}"), 987654),
+            label_source: LabelSource::Gold,
+            record_id: None,
+        })
+        .collect();
+    fit_err(absent);
+    // Wrong-typed / extra / missing output fields.
+    let mut wrong_ty = train();
+    for x in &mut wrong_ty {
+        x.output
+            .insert("amount_paise".into(), Value::String("45000".into()));
+    }
+    fit_err(wrong_ty);
+    let mut extra = train();
+    for x in &mut extra {
+        x.output.insert("surprise".into(), Value::Int(1));
+    }
+    fit_err(extra);
+    let mut missing = train();
+    for x in &mut missing {
+        x.output.remove("amount_paise");
+    }
+    fit_err(missing);
+    // NUL / oversized training inputs.
+    let mut nul = train();
+    nul[0].input.push('\0');
+    fit_err(nul);
+    let mut huge = train();
+    huge[0].input = "A".repeat(65_537);
+    fit_err(huge);
+    // Adjacent captures (no delimiter) are ambiguous: schema a,b on "foo5".
+    let e = Engine::new(Policy::default()).unwrap();
+    let sch = Schema::new(vec![
+        ("a".into(), FieldType::String),
+        ("b".into(), FieldType::Int),
+    ])
+    .unwrap();
+    e.register_task(scope(), sch).unwrap();
+    let adj: Vec<Example> = [("foo", 5), ("bar", 6), ("baz", 7)]
+        .iter()
+        .map(|(a, b)| Example {
+            input: format!("{a}{b}"),
+            output: [
+                ("a".to_string(), Value::String(a.to_string())),
+                ("b".to_string(), Value::Int(*b)),
+            ]
+            .into_iter()
+            .collect(),
+            label_source: LabelSource::Gold,
+            record_id: None,
+        })
+        .collect();
+    assert!(e.fit(&scope(), &adj).is_err());
+}
+
+// ---------- holdout evidence boundary: 298 vs 299 and friends ----------
+#[test]
+fn holdout_boundary_298_299_variants() {
+    let e = fresh_engine();
+    let c = e.fit(&scope(), &train()).unwrap();
+    // 298 correct: not enough.
+    let r = e.evaluate(&scope(), &c.id, &holdout(298)).unwrap();
+    assert_eq!(r.accepted_correct, 298);
+    assert!(!r.meets_default_policy);
+    assert!(e.approve(&scope(), &c.id, &r.id).is_err());
+    // 298 correct + 1 abstention (total 299): abstentions are not evidence.
+    let mut h = holdout(298);
+    h.push(Example {
+        input: "total garbage".into(),
+        output: out("INV-1", 1),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    });
+    let r = e.evaluate(&scope(), &c.id, &h).unwrap();
+    assert_eq!((r.accepted_correct, r.abstained), (298, 1));
+    assert!(e.approve(&scope(), &c.id, &r.id).is_err());
+    // Padding to 299 with a duplicate input: rejected as non-independent.
+    let mut h = holdout(298);
+    h.push(holdout(298)[0].clone());
+    assert!(e.evaluate(&scope(), &c.id, &h).is_err());
+    // Distinct inputs but duplicate record_id: rejected.
+    let mut h = holdout(299);
+    for x in &mut h {
+        x.record_id = Some("same-record".into());
+    }
+    assert!(e.evaluate(&scope(), &c.id, &h).is_err());
+    // Mixed gold/teacher labels: rejected.
+    let mut h = holdout(299);
+    h[0].label_source = LabelSource::Teacher;
+    assert!(e.evaluate(&scope(), &c.id, &h).is_err());
+    // One leaked training input among 299: rejected.
+    let mut h = holdout(298);
+    h.push(train()[0].clone());
+    assert!(e.evaluate(&scope(), &c.id, &h).is_err());
+    // Empty holdout: rejected.
+    assert!(e.evaluate(&scope(), &c.id, &[]).is_err());
+    // 299 correct + 1 incorrect (300 total): a single false accept blocks.
+    let mut h = holdout(300);
+    h[299]
+        .output
+        .insert("amount_paise".into(), Value::Int(424242));
+    let r = e.evaluate(&scope(), &c.id, &h).unwrap();
+    assert_eq!((r.accepted_correct, r.accepted_incorrect), (299, 1));
+    assert!(e.approve(&scope(), &c.id, &r.id).is_err());
+    // 299 correct + abstentions: approves (coverage is not correctness).
+    let mut h = holdout(299);
+    for i in 0..50 {
+        h.push(Example {
+            input: format!("garbage {i}"),
+            output: out("INV-1", 1),
+            label_source: LabelSource::Gold,
+            record_id: None,
+        });
+    }
+    let r = e.evaluate(&scope(), &c.id, &h).unwrap();
+    assert_eq!((r.accepted_correct, r.abstained), (299, 50));
+    assert!(r.meets_default_policy);
+    assert!(e.approve(&scope(), &c.id, &r.id).is_ok());
+    // Holdout containing i64 extremes evaluates exactly.
+    let e2 = fresh_engine();
+    let c2 = e2.fit(&scope(), &train()).unwrap();
+    let mut h = holdout(299);
+    h[0] = ex("INV-MAX", i64::MAX);
+    h[1] = ex("INV-MIN", i64::MIN);
+    h[2] = ex("INV-ZERO", 0);
+    let r = e2.evaluate(&scope(), &c2.id, &h).unwrap();
+    assert_eq!(r.accepted_correct, 299);
+    assert!(e2.approve(&scope(), &c2.id, &r.id).is_ok());
+}
+
+#[test]
+fn policy_min_holdout_floor_and_raised_boundary() {
+    // The 299 floor cannot be configured away.
+    for min in [0usize, 1, 298] {
+        let p = Policy {
+            min_holdout_accepted: min,
+            ..Policy::default()
+        };
+        assert!(Engine::new(p).is_err(), "min={min}");
+    }
+    // A raised floor moves the boundary: 299 fails, 300 passes.
+    let p = Policy {
+        min_holdout_accepted: 300,
+        ..Policy::default()
+    };
+    let e = Engine::new(p).unwrap();
+    e.register_task(scope(), schema()).unwrap();
+    let c = e.fit(&scope(), &train()).unwrap();
+    let r299 = e.evaluate(&scope(), &c.id, &holdout(299)).unwrap();
+    assert!(!r299.meets_default_policy);
+    assert!(e.approve(&scope(), &c.id, &r299.id).is_err());
+    let r300 = e.evaluate(&scope(), &c.id, &holdout(300)).unwrap();
+    assert!(e.approve(&scope(), &c.id, &r300.id).is_ok());
+}
+
+#[test]
+fn approval_binding_cross_candidate_and_unknowns() {
+    let e = fresh_engine();
+    let c1 = e.fit(&scope(), &train()).unwrap();
+    // Second candidate, different layout, same task.
+    let mk2 = |id: &str, amt: i64| Example {
+        input: format!("Other: {id}\nAmount paise: {amt}\n"),
+        output: out(id, amt),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    };
+    let train2 = vec![
+        mk2("INV-2001", 11000),
+        mk2("INV-2002", 22000),
+        mk2("INV-2003", 33000),
+    ];
+    let c2 = e.fit(&scope(), &train2).unwrap();
+    assert_ne!(c1.id, c2.id);
+    let r1 = e.evaluate(&scope(), &c1.id, &holdout(299)).unwrap();
+    let hold2: Vec<Example> = (0..299)
+        .map(|i| mk2(&format!("INV-{}", 7000 + i), 2000 + i as i64))
+        .collect();
+    let r2 = e.evaluate(&scope(), &c2.id, &hold2).unwrap();
+    // Reports are bound to their candidate digest: cross-approval fails.
+    assert!(e.approve(&scope(), &c1.id, &r2.id).is_err());
+    assert!(e.approve(&scope(), &c2.id, &r1.id).is_err());
+    // Unknown candidate / report ids fail closed.
+    assert!(e.approve(&scope(), "cand-nope", &r1.id).is_err());
+    assert!(e.approve(&scope(), &c1.id, "rep-nope").is_err());
+    assert!(e.evaluate(&scope(), "cand-nope", &holdout(3)).is_err());
+    assert!(e.export_candidate(&scope(), "cand-nope").is_err());
+    // Correct pairing still works after the failed attempts.
+    assert!(e.approve(&scope(), &c1.id, &r1.id).is_ok());
+}
+
+// ---------- import: tampering and recomputed-digest attacks ----------
+fn json_escape(s: &str) -> String {
+    let mut o = String::new();
+    for ch in s.chars() {
+        match ch {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            '\0' => o.push_str("\\u0000"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
+fn rule_json(r: &Rule) -> String {
+    let segs: Vec<String> = r
+        .segments
+        .iter()
+        .map(|s| match s {
+            Segment::Literal { text } => {
+                format!("{{\"op\":\"literal\",\"text\":\"{}\"}}", json_escape(text))
+            }
+            Segment::Capture {
+                field,
+                ty,
+                max_bytes,
+            } => format!(
+                "{{\"op\":\"capture\",\"field\":\"{}\",\"type\":\"{}\",\"max_bytes\":{}}}",
+                field,
+                match ty {
+                    FieldType::String => "string",
+                    FieldType::Int => "int",
+                },
+                max_bytes
+            ),
+        })
+        .collect();
+    format!(
+        "{{\"id\":\"{}\",\"grammar_version\":{},\"segments\":[{}]}}",
+        r.id,
+        r.grammar_version,
+        segs.join(",")
+    )
+}
+/// Hand-build an artifact with a CORRECT digest for arbitrary scope/schema/
+/// rules — i.e. the strongest attacker who knows the (unkeyed) digest scheme.
+fn artifact_with_valid_digest(s: &Scope, sch: &Schema, rules: &[Rule]) -> String {
+    let digest = candidate_digest(s, sch, rules);
+    let fields: Vec<String> = sch
+        .fields
+        .iter()
+        .map(|f| {
+            format!(
+                "{{\"name\":\"{}\",\"type\":\"{}\"}}",
+                f.name,
+                match f.ty {
+                    FieldType::String => "string",
+                    FieldType::Int => "int",
+                }
+            )
+        })
+        .collect();
+    format!(
+        "{{\"artifact_version\":1,\"grammar_version\":1,\
+         \"scope\":{{\"namespace\":\"{}\",\"name\":\"{}\",\"version\":\"{}\",\
+         \"schema_version\":\"{}\",\"policy_revision\":\"{}\"}},\
+         \"schema\":{{\"fields\":[{}]}},\"rules\":[{}],\"digest\":\"{}\"}}",
+        s.namespace,
+        s.name,
+        s.version,
+        s.schema_version,
+        s.policy_revision,
+        fields.join(","),
+        rules.iter().map(rule_json).collect::<Vec<_>>().join(","),
+        digest
+    )
+}
+fn lit(text: &str) -> Segment {
+    Segment::Literal { text: text.into() }
+}
+fn cap(field: &str, ty: FieldType) -> Segment {
+    Segment::Capture {
+        field: field.into(),
+        ty,
+        max_bytes: 4096,
+    }
+}
+fn evil_rule() -> Rule {
+    // Captures the same fields from a completely different format.
+    Rule {
+        id: "rule-evil".into(),
+        grammar_version: 1,
+        segments: vec![
+            lit("X "),
+            cap("invoice_id", FieldType::String),
+            lit(" "),
+            cap("amount_paise", FieldType::Int),
+            lit("\n"),
+        ],
+    }
+}
+
+#[test]
+fn tampered_import_table() {
+    let (e, cand) = approved_engine();
+    let artifact = e.export_candidate(&scope(), &cand).unwrap();
+    let target = fresh_engine();
+    // Untampered import works and starts inactive (also covered upstream).
+    let imported = target.import_artifact(&scope(), &artifact).unwrap();
+    assert_eq!(imported.id, cand);
+    target.set_mode(&scope(), Mode::Serve).unwrap();
+    assert!(!target.decide(&scope(), &fmt_input("INV-1", 1)).is_hit());
+    // Every single-point tamper is rejected.
+    let flip_digest = {
+        let marker = "\"digest\":\"";
+        let i = artifact.find(marker).unwrap() + marker.len();
+        let mut t = artifact.clone();
+        let orig = t.as_bytes()[i] as char;
+        t.replace_range(i..i + 1, if orig == 'a' { "b" } else { "a" });
+        t
+    };
+    let empty_digest = {
+        let marker = "\"digest\":\"";
+        let i = artifact.find(marker).unwrap() + marker.len();
+        let j = artifact[i..].find('"').unwrap() + i;
+        format!("{}{}", &artifact[..i], &artifact[j..])
+    };
+    let tampers: Vec<String> = vec![
+        artifact.replace("Invoice: ", "Invoice; "),
+        artifact.replace("Amount paise: ", "Amount paise; "),
+        artifact.replace("amount_paise", "amount_paisf"),
+        artifact.replace("invoice_id", "invoice_ie"),
+        artifact.replace("\"max_bytes\":4096", "\"max_bytes\":4095"),
+        artifact.replace("\"max_bytes\":4096", "\"max_bytes\":999999"),
+        artifact.replace("\"grammar_version\":1", "\"grammar_version\":99"),
+        artifact.replace("\"artifact_version\":1", "\"artifact_version\":2"),
+        artifact.replace("\"artifact_version\":1", "\"artifact_version\":\"1\""),
+        artifact.replace("\"artifact_version\":1,", ""),
+        artifact.replace("\"version\":\"1\"", "\"version\":\"2\""),
+        artifact.replace("\"namespace\":\"billing\"", "\"namespace\":\"other\""),
+        flip_digest,
+        empty_digest,
+        artifact[..artifact.len() / 2].to_string(),
+        format!("{artifact}{{}}"),
+        format!("{artifact}garbage"),
+        "".into(),
+        "null".into(),
+        "[]".into(),
+        "{}".into(),
+        "123".into(),
+        "\"artifact\"".into(),
+        "not json".into(),
+        // Oversized artifact rejected by length before parsing.
+        "A".repeat(4 * 1024 * 1024 + 1),
+    ];
+    for t in &tampers {
+        assert_ne!(t, &artifact, "tamper must actually change the artifact");
+        assert!(
+            target.import_artifact(&scope(), t).is_err(),
+            "tampered artifact accepted: {:.120}",
+            t
+        );
+    }
+    // JSON-equivalent encoding (unicode escape for 'e') decodes to the same
+    // rule, so the digest still matches: import succeeds but stays inactive.
+    // This is not a bypass — the imported rule is byte-identical.
+    let escaped = artifact.replace("Invoice: ", "Invoic\\u0065: ");
+    assert_ne!(escaped, artifact);
+    assert!(target.import_artifact(&scope(), &escaped).is_ok());
+    assert!(!target.decide(&scope(), &fmt_input("INV-1", 1)).is_hit());
+}
+
+#[test]
+fn recomputed_digest_import_still_inactive_and_validated() {
+    // Attacker recomputes the unkeyed digest over an evil-format rule.
+    // Import may accept it as a CANDIDATE, but it must not serve without
+    // fresh gold evidence for THAT format.
+    let e = fresh_engine();
+    let art = artifact_with_valid_digest(&scope(), &schema(), &[evil_rule()]);
+    let imported = e.import_artifact(&scope(), &art).unwrap();
+    e.set_mode(&scope(), Mode::Serve).unwrap();
+    assert_eq!(
+        miss_reason(&e.decide(&scope(), "X INV-1 100\n")),
+        "no_active_rule"
+    );
+    assert!(!e.decide(&scope(), &fmt_input("INV-1", 100)).is_hit());
+    // Gold holdout in the NORMAL format gives the evil rule no evidence.
+    let r = e.evaluate(&scope(), &imported.id, &holdout(299)).unwrap();
+    assert_eq!(r.accepted_correct, 0);
+    assert_eq!(r.abstained, 299);
+    assert!(e.approve(&scope(), &imported.id, &r.id).is_err());
+    assert!(!e.decide(&scope(), "X INV-1 100\n").is_hit());
+    // Only matching-format gold evidence can activate it — then it serves
+    // exactly that format and nothing else.
+    let evil_hold: Vec<Example> = (0..299)
+        .map(|i| Example {
+            input: format!("X INV-{} {}\n", 5000 + i, 3000 + i),
+            output: out(&format!("INV-{}", 5000 + i), 3000 + i as i64),
+            label_source: LabelSource::Gold,
+            record_id: None,
+        })
+        .collect();
+    let r = e.evaluate(&scope(), &imported.id, &evil_hold).unwrap();
+    e.approve(&scope(), &imported.id, &r.id).unwrap();
+    match e.decide(&scope(), "X INV-1 100\n") {
+        Decision::Hit { value, .. } => assert_eq!(value, out("INV-1", 100)),
+        d => panic!("expected hit, got {d:?}"),
+    }
+    assert!(!e.decide(&scope(), &fmt_input("INV-1", 100)).is_hit());
+}
+
+#[test]
+#[allow(clippy::vec_init_then_push)] // variants built incrementally for readability
+fn recomputed_digest_invalid_rules_rejected() {
+    let e = fresh_engine();
+    let base = evil_rule();
+    let mut variants: Vec<Rule> = Vec::new();
+    // Unsupported grammar version.
+    variants.push(Rule {
+        grammar_version: 99,
+        ..base.clone()
+    });
+    variants.push(Rule {
+        grammar_version: 0,
+        ..base.clone()
+    });
+    // Unknown capture field.
+    variants.push(Rule {
+        segments: vec![
+            lit("X "),
+            cap("nope", FieldType::String),
+            lit(" "),
+            cap("amount_paise", FieldType::Int),
+            lit("\n"),
+        ],
+        ..base.clone()
+    });
+    // Wrong capture type for the field.
+    variants.push(Rule {
+        segments: vec![
+            lit("X "),
+            cap("invoice_id", FieldType::Int),
+            lit(" "),
+            cap("amount_paise", FieldType::Int),
+            lit("\n"),
+        ],
+        ..base.clone()
+    });
+    // Duplicate capture of one field.
+    variants.push(Rule {
+        segments: vec![
+            lit("X "),
+            cap("invoice_id", FieldType::String),
+            lit(" "),
+            cap("invoice_id", FieldType::String),
+            lit(" "),
+            cap("amount_paise", FieldType::Int),
+            lit("\n"),
+        ],
+        ..base.clone()
+    });
+    // Missing a schema field entirely.
+    variants.push(Rule {
+        segments: vec![lit("X "), cap("invoice_id", FieldType::String), lit("\n")],
+        ..base.clone()
+    });
+    // Adjacent captures (ambiguous delimiter).
+    variants.push(Rule {
+        segments: vec![
+            lit("X "),
+            cap("invoice_id", FieldType::String),
+            cap("amount_paise", FieldType::Int),
+            lit("\n"),
+        ],
+        ..base.clone()
+    });
+    // Capture byte caps out of range.
+    for mb in [0usize, 4097, usize::MAX] {
+        variants.push(Rule {
+            segments: vec![
+                lit("X "),
+                Segment::Capture {
+                    field: "invoice_id".into(),
+                    ty: FieldType::String,
+                    max_bytes: mb,
+                },
+                lit(" "),
+                cap("amount_paise", FieldType::Int),
+                lit("\n"),
+            ],
+            ..base.clone()
+        });
+    }
+    // Empty literal / NUL literal / no segments.
+    variants.push(Rule {
+        segments: vec![
+            lit(""),
+            cap("invoice_id", FieldType::String),
+            lit(" "),
+            cap("amount_paise", FieldType::Int),
+            lit("\n"),
+        ],
+        ..base.clone()
+    });
+    variants.push(Rule {
+        segments: vec![
+            lit("X\0 "),
+            cap("invoice_id", FieldType::String),
+            lit(" "),
+            cap("amount_paise", FieldType::Int),
+            lit("\n"),
+        ],
+        ..base.clone()
+    });
+    variants.push(Rule {
+        segments: vec![],
+        ..base.clone()
+    });
+    for v in &variants {
+        let art = artifact_with_valid_digest(&scope(), &schema(), std::slice::from_ref(v));
+        assert!(
+            e.import_artifact(&scope(), &art).is_err(),
+            "invalid rule accepted: {v:?}"
+        );
+    }
+    // Valid digest but for a different scope / schema than the task.
+    let other_scope = Scope {
+        namespace: "other".into(),
+        ..scope()
+    };
+    let art = artifact_with_valid_digest(&other_scope, &schema(), &[evil_rule()]);
+    assert!(e.import_artifact(&scope(), &art).is_err());
+    let other_schema = Schema::new(vec![
+        ("invoice_id".into(), FieldType::String),
+        ("amount".into(), FieldType::Int),
+    ])
+    .unwrap();
+    let mut r = evil_rule();
+    r.segments[3] = cap("amount", FieldType::Int);
+    let art = artifact_with_valid_digest(&scope(), &other_schema, &[r]);
+    assert!(e.import_artifact(&scope(), &art).is_err());
+    // Rule-count limits: 65 rules rejected at import even with valid digest;
+    // 17 rules import as a candidate but can never gather evidence
+    // (rule-attempt budget abstains every evaluation) nor be approved.
+    let r65: Vec<Rule> = (0..65)
+        .map(|i| Rule {
+            id: format!("rule-{i}"),
+            ..evil_rule()
+        })
+        .collect();
+    let art = artifact_with_valid_digest(&scope(), &schema(), &r65);
+    assert!(e.import_artifact(&scope(), &art).is_err());
+    let r17: Vec<Rule> = (0..17)
+        .map(|i| Rule {
+            id: format!("rule-{i}"),
+            ..evil_rule()
+        })
+        .collect();
+    let art = artifact_with_valid_digest(&scope(), &schema(), &r17);
+    let imported = e.import_artifact(&scope(), &art).unwrap();
+    let evil_hold: Vec<Example> = (0..299)
+        .map(|i| Example {
+            input: format!("X INV-{} {}\n", 5000 + i, 3000 + i),
+            output: out(&format!("INV-{}", 5000 + i), 3000 + i as i64),
+            label_source: LabelSource::Gold,
+            record_id: None,
+        })
+        .collect();
+    let rep = e.evaluate(&scope(), &imported.id, &evil_hold).unwrap();
+    assert_eq!(rep.accepted_correct, 0);
+    assert_eq!(rep.abstained, 299);
+    assert!(e.approve(&scope(), &imported.id, &rep.id).is_err());
+}
+
+// ---------- modes, generations, rollback, clear ----------
+#[test]
+fn modes_gate_serving_and_unknown_task_ops() {
+    let (e, cand) = approved_engine();
+    for mode in [Mode::Off, Mode::Observe, Mode::Shadow] {
+        e.set_mode(&scope(), mode).unwrap();
+        assert_eq!(
+            miss_reason(&e.decide(&scope(), &fmt_input("INV-1", 1))),
+            "mode_not_serve",
+            "mode {mode:?} must not serve"
+        );
+    }
+    // Shadow computes but does not serve; shadow_decide is mode-gated.
+    e.set_mode(&scope(), Mode::Shadow).unwrap();
+    match e
+        .shadow_decide(&scope(), &cand, &fmt_input("INV-1", 1))
+        .unwrap()
+    {
+        Decision::Hit {
+            value, generation, ..
+        } => {
+            assert_eq!(value, out("INV-1", 1));
+            assert_eq!(generation, 0, "shadow hits carry no serving generation");
+        }
+        d => panic!("expected shadow hit, got {d:?}"),
+    }
+    assert!(
+        e.shadow_decide(&scope(), "cand-nope", &fmt_input("INV-1", 1))
+            .is_err()
+    );
+    e.set_mode(&scope(), Mode::Serve).unwrap();
+    assert!(
+        e.shadow_decide(&scope(), &cand, &fmt_input("INV-1", 1))
+            .is_err()
+    );
+    assert!(
+        e.observe(
+            &scope(),
+            &fmt_input("INV-1", 1),
+            Some(out("INV-1", 1)),
+            true
+        )
+        .is_err()
+    );
+    assert_hit_exact(&e, &scope(), "INV-1", 1);
+    // Unknown task: decide misses (never panics), management ops error.
+    let ghost = Scope {
+        namespace: "ghost".into(),
+        ..scope()
+    };
+    assert_eq!(
+        miss_reason(&e.decide(&ghost, &fmt_input("INV-1", 1))),
+        "unknown_task"
+    );
+    assert!(e.mode(&ghost).is_err());
+    assert!(e.set_mode(&ghost, Mode::Serve).is_err());
+    assert!(e.fit(&ghost, &train()).is_err());
+    assert!(e.disable(&ghost).is_err());
+    assert!(e.rollback(&ghost).is_err());
+    assert!(e.clear(&ghost).is_err());
+    assert!(e.stats(&ghost).is_err());
+    // Clear removes everything; re-register starts fresh and inactive.
+    e.clear(&scope()).unwrap();
+    assert_eq!(
+        miss_reason(&e.decide(&scope(), &fmt_input("INV-1", 1))),
+        "unknown_task"
+    );
+    assert!(e.clear(&scope()).is_err());
+    e.register_task(scope(), schema()).unwrap();
+    e.set_mode(&scope(), Mode::Serve).unwrap();
+    assert_eq!(
+        miss_reason(&e.decide(&scope(), &fmt_input("INV-1", 1))),
+        "no_active_rule"
+    );
+    assert!(e.rollback(&scope()).is_err(), "no history to roll back to");
+}
+
+#[test]
+fn generation_rollback_disable_sequence() {
+    let e = fresh_engine();
+    // Generation 1: invoice layout.
+    let c1 = e.fit(&scope(), &train()).unwrap();
+    let r1 = e.evaluate(&scope(), &c1.id, &holdout(299)).unwrap();
+    assert_eq!(e.approve(&scope(), &c1.id, &r1.id).unwrap(), 1);
+    e.set_mode(&scope(), Mode::Serve).unwrap();
+    // Generation 2: different layout replaces serving.
+    let mk2 = |id: &str, amt: i64| Example {
+        input: format!("Other: {id}\nAmount paise: {amt}\n"),
+        output: out(id, amt),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    };
+    let c2 = e
+        .fit(
+            &scope(),
+            &[
+                mk2("INV-2001", 11000),
+                mk2("INV-2002", 22000),
+                mk2("INV-2003", 33000),
+            ],
+        )
+        .unwrap();
+    let hold2: Vec<Example> = (0..299)
+        .map(|i| mk2(&format!("INV-{}", 7000 + i), 2000 + i as i64))
+        .collect();
+    let r2 = e.evaluate(&scope(), &c2.id, &hold2).unwrap();
+    assert_eq!(e.approve(&scope(), &c2.id, &r2.id).unwrap(), 2);
+    match e.decide(&scope(), "Other: INV-5\nAmount paise: 5\n") {
+        Decision::Hit { generation, .. } => assert_eq!(generation, 2),
+        d => panic!("expected gen2 hit, got {d:?}"),
+    }
+    assert!(!e.decide(&scope(), &fmt_input("INV-5", 5)).is_hit());
+    // Rollback to generation 1; hits carry generation 1 again.
+    assert_eq!(e.rollback(&scope()).unwrap(), 1);
+    match e.decide(&scope(), &fmt_input("INV-5", 5)) {
+        Decision::Hit {
+            generation, value, ..
+        } => {
+            assert_eq!(generation, 1);
+            assert_eq!(value, out("INV-5", 5));
+        }
+        d => panic!("expected gen1 hit, got {d:?}"),
+    }
+    assert!(
+        !e.decide(&scope(), "Other: INV-5\nAmount paise: 5\n")
+            .is_hit()
+    );
+    // No generation before 1.
+    assert!(e.rollback(&scope()).is_err());
+    // Disable, then rollback re-enables the most recent approved generation.
+    e.disable(&scope()).unwrap();
+    assert!(!e.decide(&scope(), &fmt_input("INV-5", 5)).is_hit());
+    assert_eq!(e.rollback(&scope()).unwrap(), 2);
+    assert!(
+        e.decide(&scope(), "Other: INV-5\nAmount paise: 5\n")
+            .is_hit()
+    );
+    assert_eq!(e.rollback(&scope()).unwrap(), 1);
+    let st = e.stats(&scope()).unwrap();
+    assert_eq!(st.approvals, 2);
+    assert_eq!(st.disables, 1);
+    assert_eq!(st.rollbacks, 3);
+    assert_eq!(st.generation, 1);
+}
+
+#[test]
+fn determinism_fit_evaluate_decide_export() {
+    let (e1, cand1) = approved_engine();
+    let (e2, cand2) = approved_engine();
+    assert_eq!(cand1, cand2);
+    assert_eq!(
+        e1.export_candidate(&scope(), &cand1).unwrap(),
+        e2.export_candidate(&scope(), &cand2).unwrap()
+    );
+    // Same input -> identical Decision, repeatedly.
+    let d = e1.decide(&scope(), &fmt_input("INV-77", 777));
+    for _ in 0..50 {
+        assert_eq!(e1.decide(&scope(), &fmt_input("INV-77", 777)), d);
+        assert_eq!(e2.decide(&scope(), &fmt_input("INV-77", 777)), d);
+    }
+    // Refit / re-evaluate are identity-stable.
+    let c = e1.fit(&scope(), &train()).unwrap();
+    assert_eq!(c.id, cand1);
+    let ra = e1.evaluate(&scope(), &c.id, &holdout(299)).unwrap();
+    let rb = e1.evaluate(&scope(), &c.id, &holdout(299)).unwrap();
+    assert_eq!(ra.id, rb.id);
+    assert_eq!(ra.accepted_correct, rb.accepted_correct);
+    assert_eq!(ra.holdout_digest, rb.holdout_digest);
+}
+
+#[test]
+fn stats_exact_counts_scripted() {
+    let (e, _) = approved_engine();
+    let st = e.stats(&scope()).unwrap();
+    assert_eq!((st.fits, st.evaluations, st.approvals), (1, 1, 1));
+    assert_eq!((st.hits, st.misses, st.conflicts), (0, 0, 0));
+    assert_eq!(st.generation, 1);
+    assert_eq!(st.mode, "serve");
+    for i in 0..3 {
+        assert!(
+            e.decide(&scope(), &fmt_input(&format!("INV-{i}"), i))
+                .is_hit()
+        );
+    }
+    for bad in ["garbage", "", "Invoice: INV-1\nAmount paise: 007\n"] {
+        assert!(!e.decide(&scope(), bad).is_hit());
+    }
+    let st = e.stats(&scope()).unwrap();
+    assert_eq!((st.hits, st.misses, st.conflicts), (3, 3, 0));
+    e.disable(&scope()).unwrap();
+    assert!(!e.decide(&scope(), &fmt_input("INV-1", 1)).is_hit());
+    e.rollback(&scope()).unwrap();
+    assert!(e.decide(&scope(), &fmt_input("INV-1", 1)).is_hit());
+    let st = e.stats(&scope()).unwrap();
+    assert_eq!((st.hits, st.misses), (4, 4));
+    assert_eq!((st.disables, st.rollbacks), (1, 1));
+    assert!(st.active_candidate.is_some());
+}
+
+// ---------- policy limits / capacity / observe bounds ----------
+#[test]
+fn policy_validation_and_task_capacity() {
+    let bad_limits = [
+        Limits {
+            max_input_bytes: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_input_bytes: 1_048_577,
+            ..Limits::default()
+        },
+        Limits {
+            max_fields: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_fields: 17,
+            ..Limits::default()
+        },
+        Limits {
+            max_rules_per_task: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_rules_per_task: 65,
+            ..Limits::default()
+        },
+        Limits {
+            max_tasks: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_tasks: 129,
+            ..Limits::default()
+        },
+        Limits {
+            max_rule_attempts: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_rule_attempts: 65,
+            ..Limits::default()
+        },
+        Limits {
+            max_capture_bytes: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_capture_bytes: 4097,
+            ..Limits::default()
+        },
+    ];
+    for l in bad_limits {
+        assert!(
+            Engine::new(Policy {
+                limits: l,
+                ..Policy::default()
+            })
+            .is_err()
+        );
+    }
+    // Task capacity: at cap, new tasks rejected but re-registering an
+    // existing task (same schema) still succeeds; clearing frees a slot.
+    let p = Policy {
+        limits: Limits {
+            max_tasks: 2,
+            ..Limits::default()
+        },
+        ..Policy::default()
+    };
+    let e = Engine::new(p).unwrap();
+    let s_b = Scope {
+        namespace: "b".into(),
+        ..scope()
+    };
+    let s_c = Scope {
+        namespace: "c".into(),
+        ..scope()
+    };
+    e.register_task(scope(), schema()).unwrap();
+    e.register_task(s_b.clone(), schema()).unwrap();
+    assert!(e.register_task(s_c.clone(), schema()).is_err());
+    e.register_task(scope(), schema()).unwrap();
+    e.clear(&s_b).unwrap();
+    e.register_task(s_c, schema()).unwrap();
+    // Field cap from policy, below the schema hard cap.
+    let p = Policy {
+        limits: Limits {
+            max_fields: 1,
+            ..Limits::default()
+        },
+        ..Policy::default()
+    };
+    let e = Engine::new(p).unwrap();
+    assert!(e.register_task(scope(), schema()).is_err());
+    let one = Schema::new(vec![("only".into(), FieldType::String)]).unwrap();
+    e.register_task(scope(), one).unwrap();
+}
+
+#[test]
+fn observe_retention_bounds_adversarial() {
+    let p = Policy {
+        limits: Limits {
+            max_retained_examples: 2,
+            ..Limits::default()
+        },
+        ..Policy::default()
+    };
+    let e = Engine::new(p).unwrap();
+    e.register_task(scope(), schema()).unwrap();
+    // Observe is mode-gated.
+    assert!(
+        e.observe(
+            &scope(),
+            &fmt_input("INV-1", 1),
+            Some(out("INV-1", 1)),
+            true
+        )
+        .is_err()
+    );
+    e.set_mode(&scope(), Mode::Observe).unwrap();
+    // Retain requires a schema-valid output and an in-limit input.
+    assert!(
+        e.observe(&scope(), &fmt_input("INV-1", 1), None, true)
+            .is_err()
+    );
+    let mut bad_out = out("INV-1", 1);
+    bad_out.insert("extra".into(), Value::Int(1));
+    assert!(
+        e.observe(&scope(), &fmt_input("INV-1", 1), Some(bad_out), true)
+            .is_err()
+    );
+    let huge = "A".repeat(65_537);
+    assert!(
+        e.observe(&scope(), &huge, Some(out("INV-1", 1)), true)
+            .is_err()
+    );
+    assert_eq!(e.stats(&scope()).unwrap().retained_examples, 0);
+    // Capacity: 2 retained, third rejected and not retained.
+    assert_eq!(
+        e.observe(
+            &scope(),
+            &fmt_input("INV-1", 1),
+            Some(out("INV-1", 1)),
+            true
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        e.observe(
+            &scope(),
+            &fmt_input("INV-2", 2),
+            Some(out("INV-2", 2)),
+            true
+        )
+        .unwrap(),
+        2
+    );
+    assert!(
+        e.observe(
+            &scope(),
+            &fmt_input("INV-3", 3),
+            Some(out("INV-3", 3)),
+            true
+        )
+        .is_err()
+    );
+    assert_eq!(e.stats(&scope()).unwrap().retained_examples, 2);
+    // Non-retaining observe never grows retention.
+    assert_eq!(
+        e.observe(&scope(), &fmt_input("INV-9", 9), None, false)
+            .unwrap(),
+        2
+    );
+}
+
+// ---------- a second layout generalizes (not hardcoded to invoices) ----------
+#[test]
+fn second_layout_generalizes_and_mutations_miss() {
+    let e = fresh_engine();
+    let fmt2 = |id: &str, amt: i64| format!("id={id};amt={amt}");
+    let mk = |id: &str, amt: i64| Example {
+        input: fmt2(id, amt),
+        output: out(id, amt),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    };
+    let c = e
+        .fit(
+            &scope(),
+            &[mk("AAA-1", 100), mk("BBB-2", 200), mk("CCC-3", 300)],
+        )
+        .unwrap();
+    let hold: Vec<Example> = (0..299)
+        .map(|i| mk(&format!("H{i}"), 1000 + i as i64))
+        .collect();
+    let r = e.evaluate(&scope(), &c.id, &hold).unwrap();
+    e.approve(&scope(), &c.id, &r.id).unwrap();
+    e.set_mode(&scope(), Mode::Serve).unwrap();
+    let mut rng = Rng::new(7);
+    for _ in 0..500 {
+        let id = format!("X{}-{}", rng.below(100_000), rng.below(1000));
+        let amt = rng.next() as i64;
+        match e.decide(&scope(), &fmt2(&id, amt)) {
+            Decision::Hit { value, .. } => assert_eq!(value, out(&id, amt)),
+            d => panic!("expected hit {id} {amt}, got {d:?}"),
+        }
+    }
+    for bad in [
+        "id=AAA-1;amt=100\n", // trailing newline not in layout
+        "id=AAA-1,amt=100",
+        "id=AAA-1; amt=100",
+        "id =AAA-1;amt=100",
+        "ID=AAA-1;amt=100",
+        "id=AAA-1;amt=0100",
+        "id=AAA-1;amt=+100",
+        "id=AAA-1;amt=100;amt=200",
+        "id=;amt=100",
+        "id=AAA-1;amt=",
+        "id=AAA 1;amt=100",
+    ] {
+        assert_miss(&e, bad);
+    }
+}
+
+// ---------- concurrency ----------
+#[test]
+fn concurrent_decide_disable_rollback_mode_toggle() {
+    let (engine, _) = approved_engine();
+    let e = Arc::new(engine);
+    let before = e.stats(&scope()).unwrap();
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 500;
+    let mut handles = Vec::new();
+    for t in 0..THREADS {
+        let e = e.clone();
+        handles.push(std::thread::spawn(move || {
+            let (mut hits, mut misses) = (0usize, 0usize);
+            for i in 0..PER_THREAD {
+                let id = format!("INV-{t}-{i}");
+                let amt = (t * 100_000 + i) as i64;
+                match e.decide(&scope(), &fmt_input(&id, amt)) {
+                    Decision::Hit {
+                        value, generation, ..
+                    } => {
+                        // A hit racing disable/rollback/mode-toggle must
+                        // still be exact and from the approved generation.
+                        assert_eq!(value, out(&id, amt));
+                        assert_eq!(generation, 1);
+                        hits += 1;
+                    }
+                    Decision::Miss { reason } => {
+                        assert!(
+                            reason == "mode_not_serve" || reason == "no_active_rule",
+                            "unexpected miss reason {reason}"
+                        );
+                        misses += 1;
+                    }
+                }
+            }
+            (hits, misses)
+        }));
+    }
+    // Hammer lifecycle transitions from the main thread while deciding.
+    for _ in 0..100 {
+        e.disable(&scope()).unwrap();
+        let _ = e.rollback(&scope());
+        e.set_mode(&scope(), Mode::Off).unwrap();
+        e.set_mode(&scope(), Mode::Serve).unwrap();
+    }
+    let (mut hits, mut misses) = (0usize, 0usize);
+    for h in handles {
+        let (hh, mm) = h.join().expect("decide thread panicked");
+        hits += hh;
+        misses += mm;
+    }
+    assert_eq!(hits + misses, THREADS * PER_THREAD);
+    // Stats account for every single decision, even under contention.
+    let after = e.stats(&scope()).unwrap();
+    assert_eq!(after.hits - before.hits, hits as u64);
+    assert_eq!(after.misses - before.misses, misses as u64);
+    // Final state is deterministic: disabled misses, rollback serves exactly.
+    e.set_mode(&scope(), Mode::Serve).unwrap();
+    e.disable(&scope()).unwrap();
+    assert!(!e.decide(&scope(), &fmt_input("INV-1", 1)).is_hit());
+    e.rollback(&scope()).unwrap();
+    assert_hit_exact(&e, &scope(), "INV-1", 1);
+}
+
+#[test]
+fn concurrent_mixed_operations_no_panic_exact_hits() {
+    let (engine, cand) = approved_engine();
+    let e = Arc::new(engine);
+    let hold = Arc::new(holdout(299));
+    let train_set = Arc::new(train());
+    let mut handles = Vec::new();
+    // Deciders.
+    for t in 0..4 {
+        let e = e.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..400 {
+                let id = format!("INV-M{t}-{i}");
+                let amt = i as i64 - 200;
+                match e.decide(&scope(), &fmt_input(&id, amt)) {
+                    Decision::Hit { value, .. } => assert_eq!(value, out(&id, amt)),
+                    d => panic!("serving engine must hit, got {d:?}"),
+                }
+                // Interleaved garbage always misses, never conflicts.
+                assert!(!e.decide(&scope(), "garbage").is_hit());
+            }
+        }));
+    }
+    // Fitters / evaluators / exporters racing the deciders.
+    for _ in 0..2 {
+        let (e, hold, train_set, cand) = (e.clone(), hold.clone(), train_set.clone(), cand.clone());
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..10 {
+                let c = e.fit(&scope(), &train_set).unwrap();
+                assert_eq!(c.id, cand, "concurrent refit identity drift");
+                let r = e.evaluate(&scope(), &c.id, &hold).unwrap();
+                assert_eq!(r.accepted_correct, 299);
+                let art = e.export_candidate(&scope(), &c.id).unwrap();
+                assert!(art.contains("\"artifact_version\":1"));
+                let _ = e.stats(&scope()).unwrap();
+                let _ = e.mode(&scope()).unwrap();
+            }
+        }));
+    }
+    // Registrars for other tenants racing everything.
+    for t in 0..2 {
+        let e = e.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..20 {
+                let s = Scope {
+                    namespace: format!("tenant-{t}-{i}"),
+                    ..scope()
+                };
+                e.register_task(s.clone(), schema()).unwrap();
+                e.set_mode(&s, Mode::Serve).unwrap();
+                assert_eq!(
+                    miss_reason(&e.decide(&s, &fmt_input("INV-1", 1))),
+                    "no_active_rule"
+                );
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+    // The original task is untouched and still serving exactly.
+    assert_hit_exact(&e, &scope(), "INV-final", -42);
+    let st = e.stats(&scope()).unwrap();
+    assert_eq!(st.hits, 4 * 400 + 1);
+    assert_eq!(st.misses, 4 * 400);
+}
+
+#[test]
+fn concurrent_approve_race_single_winner_state_consistent() {
+    // Two threads approve two different candidates for the same task.
+    // Either may win last, but serving must be exactly one whole layout
+    // (never a torn mix), with a generation in {1, 2}.
+    let e = Arc::new(fresh_engine());
+    let c1 = e.fit(&scope(), &train()).unwrap();
+    let r1 = e.evaluate(&scope(), &c1.id, &holdout(299)).unwrap();
+    let mk2 = |id: &str, amt: i64| Example {
+        input: format!("Other: {id}\nAmount paise: {amt}\n"),
+        output: out(id, amt),
+        label_source: LabelSource::Gold,
+        record_id: None,
+    };
+    let c2 = e
+        .fit(
+            &scope(),
+            &[
+                mk2("INV-2001", 11000),
+                mk2("INV-2002", 22000),
+                mk2("INV-2003", 33000),
+            ],
+        )
+        .unwrap();
+    let hold2: Vec<Example> = (0..299)
+        .map(|i| mk2(&format!("INV-{}", 7000 + i), 2000 + i as i64))
+        .collect();
+    let r2 = e.evaluate(&scope(), &c2.id, &hold2).unwrap();
+    e.set_mode(&scope(), Mode::Serve).unwrap();
+    let (e1, e2) = (e.clone(), e.clone());
+    let (id1, rep1, id2, rep2) = (c1.id.clone(), r1.id.clone(), c2.id.clone(), r2.id.clone());
+    let h1 = std::thread::spawn(move || e1.approve(&scope(), &id1, &rep1));
+    let h2 = std::thread::spawn(move || e2.approve(&scope(), &id2, &rep2));
+    let g1 = h1.join().unwrap().unwrap();
+    let g2 = h2.join().unwrap().unwrap();
+    assert_eq!(
+        [g1.min(g2), g1.max(g2)],
+        [1, 2],
+        "generations must be 1 and 2"
+    );
+    let d_inv = e.decide(&scope(), &fmt_input("INV-5", 5));
+    let d_oth = e.decide(&scope(), "Other: INV-5\nAmount paise: 5\n");
+    // Exactly one layout serves, at generation 2, with exact values.
+    assert_ne!(d_inv.is_hit(), d_oth.is_hit(), "{d_inv:?} vs {d_oth:?}");
+    let winner = if d_inv.is_hit() { d_inv } else { d_oth };
+    match winner {
+        Decision::Hit {
+            value, generation, ..
+        } => {
+            assert_eq!(value, out("INV-5", 5));
+            assert_eq!(generation, 2);
+        }
+        d => panic!("expected hit, got {d:?}"),
+    }
+    // Rollback reaches the other layout at generation 1.
+    assert_eq!(e.rollback(&scope()).unwrap(), 1);
+    assert_ne!(
+        e.decide(&scope(), &fmt_input("INV-5", 5)).is_hit(),
+        e.decide(&scope(), "Other: INV-5\nAmount paise: 5\n")
+            .is_hit()
+    );
+}

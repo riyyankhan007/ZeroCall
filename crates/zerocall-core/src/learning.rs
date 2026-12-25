@@ -7,7 +7,7 @@ use crate::types::{Error, Example, FieldType, Result, Schema, Scope, Value, inva
 use crate::vm::{parse_canonical_i64, valid_token};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-fn align(schema: &Schema, ex: &Example) -> Option<Vec<Segment>> {
+fn align(schema: &Schema, ex: &Example, limits: &Limits) -> Option<Vec<Segment>> {
     // Find unique span for every field value; reject absent/duplicated/ambiguous.
     let mut spans: Vec<(usize, usize, String, FieldType)> = Vec::new();
     for f in &schema.fields {
@@ -26,9 +26,20 @@ fn align(schema: &Schema, ex: &Example) -> Option<Vec<Segment>> {
             }
             _ => return None,
         }
+        if repr.len() > limits.max_capture_bytes {
+            return None; // can never be captured under the configured limit
+        }
         let occ: Vec<usize> = ex.input.match_indices(&repr).map(|(i, _)| i).collect();
         if occ.len() != 1 {
             return None;
+        }
+        // match_indices is non-overlapping: "aa" in "aaa" reports one hit but
+        // also occurs at offset 1. Any second occurrence must start inside
+        // the first span, so check those starts explicitly (ambiguity).
+        for start in (occ[0] + 1)..(occ[0] + repr.len()) {
+            if ex.input.get(start..start + repr.len()) == Some(repr.as_str()) {
+                return None;
+            }
         }
         spans.push((occ[0], occ[0] + repr.len(), f.name.clone(), f.ty));
     }
@@ -51,7 +62,7 @@ fn align(schema: &Schema, ex: &Example) -> Option<Vec<Segment>> {
         segments.push(Segment::Capture {
             field: name.clone(),
             ty: *ty,
-            max_bytes: 4096,
+            max_bytes: limits.max_capture_bytes,
         });
         pos = *end;
     }
@@ -70,10 +81,15 @@ pub fn synthesize(
     examples: &[Example],
     limits: &Limits,
 ) -> Result<Candidate> {
+    scope.validate()?;
+    schema.validate()?;
     if examples.len() > limits.max_retained_examples {
         return Err(Error::Limit("too many training examples".into()));
     }
-    let total_bytes: usize = examples.iter().map(|e| e.input.len()).sum();
+    let total_bytes: usize = examples
+        .iter()
+        .map(|e| e.input.len())
+        .fold(0usize, |a, b| a.saturating_add(b));
     if total_bytes > limits.max_retained_bytes {
         return Err(Error::Limit("training bytes over limit".into()));
     }
@@ -104,7 +120,7 @@ pub fn synthesize(
     type Group = (Vec<Segment>, Vec<(String, crate::types::Output)>);
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for ex in &distinct {
-        if let Some(segments) = align(schema, ex) {
+        if let Some(segments) = align(schema, ex, limits) {
             let key = serde_json::to_string(&segments).unwrap_or_default();
             groups
                 .entry(key)
@@ -128,17 +144,17 @@ pub fn synthesize(
             grammar_version: GRAMMAR_VERSION,
             segments,
         };
-        validate_rule(&rule, schema, limits)?;
-        // Every supporting training example must reproduce exactly under the VM.
-        for (input, expected) in &inputs {
-            match crate::vm::execute(&rule, input, limits) {
-                Some(out) if out == *expected => {}
-                _ => {
-                    return Err(Error::Insufficient(
-                        "synthesized rule does not reproduce training example".into(),
-                    ));
-                }
-            }
+        // A layout that fails validation or does not reproduce every
+        // supporting example is dropped, not fatal: other layouts may still
+        // be sound. If none survive, the fit is Insufficient below.
+        if validate_rule(&rule, schema, limits).is_err() {
+            continue;
+        }
+        let reproduces = inputs.iter().all(|(input, expected)| {
+            matches!(crate::vm::execute(&rule, input, limits), Some(out) if out == *expected)
+        });
+        if !reproduces {
+            continue;
         }
         support += inputs.len();
         train_inputs.extend(inputs.into_iter().map(|(i, _)| i));
@@ -149,8 +165,25 @@ pub fn synthesize(
             "no layout with >=3 distinct supporting examples".into(),
         ));
     }
-    if rules.len() > limits.max_rules_per_task {
+    // A candidate with more rules than the attempt budget could never serve
+    // (execute_rules would always abstain), so cap at both limits.
+    if rules.len() > limits.max_rules_per_task.min(limits.max_rule_attempts) {
         return Err(Error::Limit("too many rules per task".into()));
+    }
+    let mut rule_ids = HashSet::new();
+    let mut compiled_bytes = 0usize;
+    for rule in &rules {
+        if !rule_ids.insert(&rule.id) {
+            return invalid("duplicate rule id (digest-prefix collision)");
+        }
+        compiled_bytes = compiled_bytes.saturating_add(
+            serde_json::to_string(rule)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX),
+        );
+    }
+    if compiled_bytes > limits.max_compiled_bytes {
+        return Err(Error::Limit("compiled candidate over limit".into()));
     }
     rules.sort_by(|a, b| a.id.cmp(&b.id));
     let digest = candidate_digest(scope, schema, &rules);

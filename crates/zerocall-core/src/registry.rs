@@ -8,8 +8,43 @@ use crate::types::{
     Decision, Error, Example, LabelSource, Mode, Output, Result, Schema, Scope, invalid,
 };
 use crate::vm::execute_rules;
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+/// Retained approved generations per task (rollback depth). Bounded so
+/// repeated approvals cannot grow memory without limit.
+const MAX_HISTORY: usize = 128;
+
+/// Candidate-level rule checks shared by approve/import: count within both
+/// the per-task and attempt budgets, unique ids, each rule valid, total
+/// compiled size bounded.
+fn check_candidate_rules(
+    candidate: &Candidate,
+    schema: &Schema,
+    limits: &crate::policy::Limits,
+    max_rules: usize,
+) -> Result<()> {
+    if candidate.rules.is_empty() || candidate.rules.len() > max_rules {
+        return invalid("bad candidate rule count");
+    }
+    let mut ids = HashSet::new();
+    let mut compiled = 0usize;
+    for rule in &candidate.rules {
+        if !ids.insert(&rule.id) {
+            return invalid("duplicate rule id in candidate");
+        }
+        validate_rule(rule, schema, limits)?;
+        compiled = compiled.saturating_add(
+            serde_json::to_string(rule)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX),
+        );
+    }
+    if compiled > limits.max_compiled_bytes {
+        return Err(Error::Limit("compiled candidate over limit".into()));
+    }
+    Ok(())
+}
 
 struct TaskState {
     schema: Schema,
@@ -47,13 +82,29 @@ impl Engine {
         &self.policy
     }
 
+    // Fail closed on lock poisoning instead of panicking: a poisoned lock
+    // means a prior mutation may be partial, so no serving or mutation.
+    fn read_state(&self) -> Result<RwLockReadGuard<'_, State>> {
+        self.state
+            .read()
+            .map_err(|_| Error::Policy("engine lock poisoned; failing closed".into()))
+    }
+    fn write_state(&self) -> Result<RwLockWriteGuard<'_, State>> {
+        self.state
+            .write()
+            .map_err(|_| Error::Policy("engine lock poisoned; failing closed".into()))
+    }
+    fn stored_candidate_cap(&self) -> usize {
+        self.policy.limits.max_candidates_per_fit.max(1)
+    }
+
     pub fn register_task(&self, scope: Scope, schema: Schema) -> Result<()> {
         scope.validate()?;
         schema.validate()?;
         if schema.fields.len() > self.policy.limits.max_fields {
             return Err(Error::Limit("too many fields".into()));
         }
-        let mut st = self.state.write().unwrap();
+        let mut st = self.write_state()?;
         if let Some(t) = st.tasks.get(&scope.key()) {
             if t.schema != schema {
                 return invalid("task already registered with different schema");
@@ -89,7 +140,8 @@ impl Engine {
         scope: &Scope,
         f: impl FnOnce(&mut TaskState) -> Result<R>,
     ) -> Result<R> {
-        let mut st = self.state.write().unwrap();
+        scope.validate()?;
+        let mut st = self.write_state()?;
         let t = st
             .tasks
             .get_mut(&scope.key())
@@ -105,7 +157,8 @@ impl Engine {
         })
     }
     pub fn mode(&self, scope: &Scope) -> Result<Mode> {
-        let st = self.state.read().unwrap();
+        scope.validate()?;
+        let st = self.read_state()?;
         st.tasks
             .get(&scope.key())
             .map(|t| t.mode)
@@ -113,16 +166,30 @@ impl Engine {
     }
 
     pub fn fit(&self, scope: &Scope, examples: &[Example]) -> Result<Candidate> {
+        scope.validate()?;
         let schema = {
-            let st = self.state.read().unwrap();
+            let st = self.read_state()?;
             st.tasks
                 .get(&scope.key())
                 .map(|t| t.schema.clone())
                 .ok_or_else(|| Error::NotFound("task not registered".into()))?
         };
         let candidate = synthesize(scope, &schema, examples, &self.policy.limits)?;
+        let cap = self.stored_candidate_cap();
         self.with_task(scope, |t| {
             Stats::bump(&mut t.stats.fits);
+            // Never silently overwrite: same id + same digest is the same
+            // candidate (keep its state/train inputs, e.g. Approved);
+            // same id + different digest is an id collision, reject.
+            if let Some(existing) = t.candidates.get(&candidate.id) {
+                if existing.digest == candidate.digest {
+                    return Ok(existing.clone());
+                }
+                return invalid("candidate id collision with different digest");
+            }
+            if t.candidates.len() >= cap {
+                return Err(Error::Limit("too many stored candidates".into()));
+            }
             t.candidates.insert(candidate.id.clone(), candidate.clone());
             Ok(candidate)
         })
@@ -134,8 +201,9 @@ impl Engine {
         candidate_id: &str,
         holdout: &[Example],
     ) -> Result<Report> {
+        scope.validate()?;
         let candidate = {
-            let st = self.state.read().unwrap();
+            let st = self.read_state()?;
             let t = st
                 .tasks
                 .get(&scope.key())
@@ -155,7 +223,22 @@ impl Engine {
             self.policy.min_holdout_accepted,
             self.policy.epoch,
         )?;
+        let cap = self.stored_candidate_cap();
         self.with_task(scope, |t| {
+            // The candidate must not have been swapped while evaluating
+            // outside the lock; the report binds the evaluated digest.
+            match t.candidates.get(candidate_id) {
+                Some(c) if c.digest == report.candidate_digest => {}
+                _ => return invalid("candidate changed during evaluation"),
+            }
+            if let Some(existing) = t.reports.get(&report.id)
+                && existing != &report
+            {
+                return invalid("report id collision with different contents");
+            }
+            if !t.reports.contains_key(&report.id) && t.reports.len() >= cap {
+                return Err(Error::Limit("too many stored reports".into()));
+            }
             Stats::bump(&mut t.stats.evaluations);
             if let Some(c) = t.candidates.get_mut(candidate_id)
                 && c.state == CandidateState::Candidate
@@ -186,6 +269,32 @@ impl Engine {
             if candidate.scope != *scope || report.scope != *scope {
                 return invalid("scope mismatch");
             }
+            if !matches!(
+                candidate.state,
+                CandidateState::Validated | CandidateState::Approved
+            ) {
+                return invalid("candidate not validated (or rejected/disabled)");
+            }
+            if candidate.schema != t.schema {
+                return invalid("candidate schema does not match task schema");
+            }
+            // Recompute the digest from the actual rules: approval must bind
+            // the bytes that will serve, not a stored string.
+            if candidate_digest(&candidate.scope, &candidate.schema, &candidate.rules)
+                != candidate.digest
+            {
+                return Err(Error::Policy(
+                    "candidate digest does not match its rules".into(),
+                ));
+            }
+            if report
+                .accepted_correct
+                .saturating_add(report.accepted_incorrect)
+                .saturating_add(report.abstained)
+                != report.total
+            {
+                return Err(Error::Policy("report counts inconsistent".into()));
+            }
             if report.candidate_id != candidate.id || report.candidate_digest != candidate.digest {
                 return Err(Error::Policy(
                     "report does not bind this candidate digest".into(),
@@ -204,23 +313,34 @@ impl Engine {
                     "gold holdout false accepts: promotion rejected".into(),
                 ));
             }
-            if report.accepted_correct < min_accepted {
+            if report.accepted_correct < min_accepted.max(299) {
                 return Err(Error::Insufficient(format!(
                     "need >={} independent gold accepted holdout cases, got {}",
                     min_accepted, report.accepted_correct
                 )));
             }
-            for rule in &candidate.rules {
-                validate_rule(rule, &t.schema, &limits)?;
-            }
-            t.generation += 1;
-            let generation = t.generation;
+            // Approval additionally requires fitting the attempt budget:
+            // a candidate that can never execute must never serve.
+            check_candidate_rules(
+                &candidate,
+                &t.schema,
+                &limits,
+                limits.max_rules_per_task.min(limits.max_rule_attempts),
+            )?;
+            let generation = t
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| Error::Limit("generation overflow".into()))?;
+            t.generation = generation;
             let ruleset = Arc::new(RuleSet {
                 generation,
                 candidate_id: candidate.id.clone(),
                 digest: candidate.digest.clone(),
                 rules: candidate.rules.clone(),
             });
+            while t.history.len() >= MAX_HISTORY {
+                t.history.remove(0); // oldest generation falls out of rollback depth
+            }
             t.history.push(ruleset.clone());
             t.active = Some(ruleset);
             if let Some(c) = t.candidates.get_mut(candidate_id) {
@@ -234,11 +354,17 @@ impl Engine {
     }
 
     pub fn decide(&self, scope: &Scope, input: &str) -> Decision {
+        if scope.validate().is_err() {
+            return Decision::miss("invalid_scope");
+        }
         if input.len() > self.policy.limits.max_input_bytes {
             return Decision::miss("input_over_limit");
         }
         let (mode, active) = {
-            let st = self.state.read().unwrap();
+            let st = match self.read_state() {
+                Ok(st) => st,
+                Err(_) => return Decision::miss("lock_poisoned"),
+            };
             match st.tasks.get(&scope.key()) {
                 Some(t) => (t.mode, t.active.clone()),
                 None => return Decision::miss("unknown_task"),
@@ -281,8 +407,12 @@ impl Engine {
         candidate_id: &str,
         input: &str,
     ) -> Result<Decision> {
+        scope.validate()?;
+        if input.len() > self.policy.limits.max_input_bytes {
+            return Ok(Decision::miss("input_over_limit"));
+        }
         let (mode, candidate) = {
-            let st = self.state.read().unwrap();
+            let st = self.read_state()?;
             let t = st
                 .tasks
                 .get(&scope.key())
@@ -295,6 +425,9 @@ impl Engine {
                     .ok_or_else(|| Error::NotFound("candidate".into()))?,
             )
         };
+        if candidate.scope != *scope {
+            return invalid("candidate scope mismatch");
+        }
         if mode != Mode::Shadow {
             return Err(Error::Policy("task not in shadow mode".into()));
         }
@@ -318,6 +451,10 @@ impl Engine {
         actual: &Output,
     ) -> Result<()> {
         self.with_task(scope, |t| {
+            t.schema.validate_output(actual)?;
+            if let Some(v) = local {
+                t.schema.validate_output(v)?;
+            }
             Stats::bump(&mut t.stats.shadow_compared);
             match local {
                 None => Stats::bump(&mut t.stats.shadow_abstain),
@@ -341,17 +478,31 @@ impl Engine {
             if t.mode != Mode::Observe {
                 return Err(Error::Policy("task not in observe mode".into()));
             }
+            if input.len() > limits.max_input_bytes || input.contains('\0') {
+                return Err(Error::Limit("input over limit or contains NUL".into()));
+            }
             Stats::bump(&mut t.stats.observed);
             if retain {
                 let output =
                     output.ok_or_else(|| Error::Invalid("retain requires output".into()))?;
                 t.schema.validate_output(&output)?;
-                if input.len() > limits.max_input_bytes {
-                    return Err(Error::Limit("input over limit".into()));
-                }
-                let bytes: usize = t.retained.iter().map(|e| e.input.len()).sum();
+                // Retained bytes must count outputs too, or a huge output
+                // string bypasses the retention budget entirely.
+                let example_bytes = |e: &Example| {
+                    e.input
+                        .len()
+                        .saturating_add(e.output.values().map(|v| v.repr().len()).sum::<usize>())
+                };
+                let bytes: usize = t
+                    .retained
+                    .iter()
+                    .map(example_bytes)
+                    .fold(0usize, |a, b| a.saturating_add(b));
+                let new_bytes = input
+                    .len()
+                    .saturating_add(output.values().map(|v| v.repr().len()).sum::<usize>());
                 if t.retained.len() >= limits.max_retained_examples
-                    || bytes + input.len() > limits.max_retained_bytes
+                    || bytes.saturating_add(new_bytes) > limits.max_retained_bytes
                 {
                     return Err(Error::Limit(
                         "retained example budget exceeded; not retained".into(),
@@ -401,7 +552,8 @@ impl Engine {
     }
 
     pub fn clear(&self, scope: &Scope) -> Result<()> {
-        let mut st = self.state.write().unwrap();
+        scope.validate()?;
+        let mut st = self.write_state()?;
         st.tasks
             .remove(&scope.key())
             .map(|_| ())
@@ -409,12 +561,19 @@ impl Engine {
     }
 
     pub fn stats(&self, scope: &Scope) -> Result<Stats> {
-        let st = self.state.read().unwrap();
+        scope.validate()?;
+        let st = self.read_state()?;
         let t = st
             .tasks
             .get(&scope.key())
             .ok_or_else(|| Error::NotFound("task".into()))?;
         let mut s = t.stats.clone();
+        // Derive from the actual snapshot so stats can never claim an
+        // active candidate/generation that is not serving.
+        s.active_candidate = t.active.as_ref().map(|r| r.candidate_id.clone());
+        if let Some(r) = &t.active {
+            s.generation = r.generation;
+        }
         s.mode = t.mode.as_str().to_string();
         s.retained_examples = t.retained.len();
         s.candidates = t.candidates.len();
@@ -423,7 +582,8 @@ impl Engine {
 
     /// Explicit export. Artifact contains rule literals, which may be sensitive.
     pub fn export_candidate(&self, scope: &Scope, candidate_id: &str) -> Result<String> {
-        let st = self.state.read().unwrap();
+        scope.validate()?;
+        let st = self.read_state()?;
         let t = st
             .tasks
             .get(&scope.key())
@@ -432,6 +592,9 @@ impl Engine {
             .candidates
             .get(candidate_id)
             .ok_or_else(|| Error::NotFound("candidate".into()))?;
+        if c.scope != *scope {
+            return invalid("candidate scope mismatch");
+        }
         Ok(serde_json::json!({
             "artifact_version": 1, "grammar_version": crate::dsl::GRAMMAR_VERSION,
             "scope": c.scope, "schema": c.schema, "rules": c.rules, "digest": c.digest,
@@ -441,6 +604,7 @@ impl Engine {
 
     /// Import is untrusted and always inactive: fresh evaluation + approval required.
     pub fn import_artifact(&self, scope: &Scope, artifact: &str) -> Result<Candidate> {
+        scope.validate()?;
         if artifact.len() > self.policy.limits.max_artifact_bytes {
             return Err(Error::Limit("artifact over limit".into()));
         }
@@ -448,6 +612,29 @@ impl Engine {
             .map_err(|e| Error::Invalid(format!("malformed artifact: {e}")))?;
         if v.get("artifact_version").and_then(|x| x.as_u64()) != Some(1) {
             return invalid("unsupported artifact version");
+        }
+        if v.get("grammar_version").and_then(|x| x.as_u64())
+            != Some(crate::dsl::GRAMMAR_VERSION as u64)
+        {
+            return invalid("unsupported artifact grammar version");
+        }
+        // Strict shape: the digest covers scope/schema/rules only, so any
+        // other field would be unauthenticated data riding along.
+        let obj = v
+            .as_object()
+            .ok_or_else(|| Error::Invalid("artifact must be a JSON object".into()))?;
+        const ARTIFACT_KEYS: [&str; 6] = [
+            "artifact_version",
+            "grammar_version",
+            "scope",
+            "schema",
+            "rules",
+            "digest",
+        ];
+        if obj.len() != ARTIFACT_KEYS.len()
+            || !obj.keys().all(|k| ARTIFACT_KEYS.contains(&k.as_str()))
+        {
+            return invalid("artifact has missing or unknown fields");
         }
         let art_scope: Scope = serde_json::from_value(v.get("scope").cloned().unwrap_or_default())
             .map_err(|_| Error::Invalid("bad artifact scope".into()))?;
@@ -457,6 +644,8 @@ impl Engine {
         let rules: Vec<crate::dsl::Rule> =
             serde_json::from_value(v.get("rules").cloned().unwrap_or_default())
                 .map_err(|_| Error::Invalid("bad artifact rules".into()))?;
+        art_scope.validate()?;
+        art_schema.validate()?;
         if art_scope != *scope {
             return invalid("artifact scope does not match task scope");
         }
@@ -478,12 +667,25 @@ impl Engine {
             support: 0,
         };
         let limits = self.policy.limits.clone();
+        let cap = self.stored_candidate_cap();
         self.with_task(scope, |t| {
             if t.schema != candidate.schema {
                 return invalid("artifact schema does not match task schema");
             }
-            for rule in &candidate.rules {
-                validate_rule(rule, &t.schema, &limits)?;
+            check_candidate_rules(&candidate, &t.schema, &limits, limits.max_rules_per_task)?;
+            // Same id + same digest: keep the existing candidate (its state
+            // and train_inputs, which holdout-leakage checks rely on);
+            // re-import must not reset an approved candidate to inactive
+            // bookkeeping or erase leakage evidence. Different digest
+            // under the same id is a collision: reject.
+            if let Some(existing) = t.candidates.get(&candidate.id) {
+                if existing.digest == candidate.digest {
+                    return Ok(existing.clone());
+                }
+                return invalid("candidate id collision with different digest");
+            }
+            if t.candidates.len() >= cap {
+                return Err(Error::Limit("too many stored candidates".into()));
             }
             t.candidates.insert(candidate.id.clone(), candidate.clone());
             Ok(candidate)

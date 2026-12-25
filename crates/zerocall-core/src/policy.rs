@@ -74,6 +74,27 @@ impl Policy {
         if l.max_capture_bytes == 0 || l.max_capture_bytes > 4_096 {
             return invalid("max_capture_bytes out of range");
         }
+        // Every limit must be bounded above: an unbounded (e.g. usize::MAX)
+        // limit is a limit bypass, however it was configured. Zero stays
+        // allowed where it simply disables a feature (fail closed).
+        if l.max_rule_ir_bytes > 1_048_576 {
+            return invalid("max_rule_ir_bytes out of range");
+        }
+        if l.max_retained_examples > 100_000 {
+            return invalid("max_retained_examples out of range");
+        }
+        if l.max_retained_bytes > 256 * 1024 * 1024 {
+            return invalid("max_retained_bytes out of range");
+        }
+        if l.max_candidates_per_fit > 65_536 {
+            return invalid("max_candidates_per_fit out of range");
+        }
+        if l.max_artifact_bytes > 64 * 1024 * 1024 {
+            return invalid("max_artifact_bytes out of range");
+        }
+        if l.max_compiled_bytes > 256 * 1024 * 1024 {
+            return invalid("max_compiled_bytes out of range");
+        }
         if self.min_holdout_accepted < 299 {
             return invalid(
                 "min_holdout_accepted must be >= 299 (1% error budget, one-sided 95%, zero errors)",

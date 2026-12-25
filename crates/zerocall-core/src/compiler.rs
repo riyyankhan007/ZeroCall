@@ -11,6 +11,21 @@ pub fn validate_rule(rule: &Rule, schema: &Schema, limits: &Limits) -> Result<()
     if rule.segments.is_empty() || rule.segments.len() > 64 {
         return invalid("bad segment count");
     }
+    if rule.id.is_empty() || rule.id.len() > 128 || rule.id.chars().any(|c| c.is_control()) {
+        return invalid("bad rule id");
+    }
+    // Cheap pre-check so a huge literal is rejected before serializing it.
+    let literal_bytes: usize = rule
+        .segments
+        .iter()
+        .map(|s| match s {
+            Segment::Literal { text } => text.len(),
+            Segment::Capture { .. } => 0,
+        })
+        .fold(0usize, |a, b| a.saturating_add(b));
+    if literal_bytes > limits.max_rule_ir_bytes {
+        return invalid("rule IR over limit");
+    }
     let ir_bytes = serde_json::to_string(rule)
         .map(|s| s.len())
         .unwrap_or(usize::MAX);

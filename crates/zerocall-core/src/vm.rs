@@ -33,22 +33,33 @@ pub fn execute(rule: &Rule, input: &str, limits: &Limits) -> Option<Output> {
     if input.len() > limits.max_input_bytes || input.contains('\0') {
         return None;
     }
+    // Defense in depth for unvalidated rules reaching the VM directly:
+    // the compiler rejects these, and the VM must fail closed too.
+    if rule.segments.is_empty() || rule.segments.len() > 64 {
+        return None;
+    }
     let bytes = input.as_bytes();
     let mut pos = 0usize;
     let mut out = Output::new();
+    let mut prev_capture = false;
     for seg in &rule.segments {
         match seg {
             Segment::Literal { text } => {
-                if !input[pos..].starts_with(text.as_str()) {
+                if text.is_empty() || !input[pos..].starts_with(text.as_str()) {
                     return None;
                 }
                 pos += text.len();
+                prev_capture = false;
             }
             Segment::Capture {
                 field,
                 ty,
                 max_bytes,
             } => {
+                if prev_capture {
+                    return None; // adjacent captures are ambiguous
+                }
+                prev_capture = true;
                 let start = pos;
                 match ty {
                     FieldType::String => {
@@ -116,5 +127,5 @@ pub fn execute_rules(
         return Err("conflicting_rules");
     }
     hits.sort_by(|a, b| a.1.cmp(&b.1));
-    Ok(Some(hits.into_iter().next().unwrap()))
+    Ok(hits.into_iter().next())
 }

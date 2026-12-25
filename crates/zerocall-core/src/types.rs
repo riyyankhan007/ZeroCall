@@ -62,8 +62,10 @@ impl Schema {
         }
         let mut seen = std::collections::HashSet::new();
         for f in &self.fields {
-            if f.name.is_empty()
-                || !f.name.chars().next().unwrap().is_ascii_lowercase() && !f.name.starts_with('_')
+            let first_ok =
+                matches!(f.name.chars().next(), Some(c) if c.is_ascii_lowercase() || c == '_');
+            if !first_ok
+                || f.name.len() > 64
                 || !f
                     .name
                     .chars()
@@ -133,7 +135,9 @@ impl Scope {
             ("schema_version", &self.schema_version),
             ("policy_revision", &self.policy_revision),
         ] {
-            if v.is_empty() || v.len() > 128 || v.contains('\0') {
+            // Control chars (incl. NUL, the key separator) would let a crafted
+            // scope alias another tenant's key; reject them outright.
+            if v.is_empty() || v.len() > 128 || v.chars().any(|c| c.is_control()) {
                 return invalid(format!("bad scope {k}"));
             }
         }
@@ -195,13 +199,15 @@ impl LabelSource {
 pub struct Example {
     pub input: String,
     pub output: Output,
-    #[serde(default = "default_gold")]
+    /// Fail closed: an unlabeled example is teacher-grade, never gold.
+    /// Gold must be asserted explicitly; it is the only source that can approve.
+    #[serde(default = "default_teacher")]
     pub label_source: LabelSource,
     #[serde(default)]
     pub record_id: Option<String>,
 }
-fn default_gold() -> LabelSource {
-    LabelSource::Gold
+fn default_teacher() -> LabelSource {
+    LabelSource::Teacher
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
