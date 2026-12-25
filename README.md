@@ -37,8 +37,17 @@ print(task.stats())
 
 - `off` (default): callback only, nothing retained.
 - `observe`: callback only; raw retention only with `Policy(retain_observed=True)`, bounded.
-- `shadow`: candidate computed and compared, callback result always returned.
+- `shadow`: candidate computed and compared, callback result returned.
 - `serve`: approved rule hits return locally (zero callback calls); misses call back exactly once.
+
+Known v0.1 defects (see `docs/requirements-matrix.md`, ZC-008/ZC-010):
+in `shadow`, and in `observe` with retention on, a callback result whose
+field values are not plain `string`/`int` (e.g. `bool`, `float`, `None`,
+ints beyond i64) — or an oversized retained input — currently raises
+`ZeroCallError` after the callback has run, instead of returning its
+result. Do not blindly retry on that error: the callback already ran.
+Also, mutating a `Policy` object's `retain_observed` after creating the
+`Engine` currently takes effect; treat `Policy` as immutable once passed in.
 
 ## Scope and limits (v0.1)
 
@@ -47,7 +56,11 @@ and `int` (canonical i64) fields. Full-input literal-layout rules only;
 formatting changes miss safely. No decimals/nesting/arrays/OCR/async/chat.
 Approval threshold: 299 independent gold accepted holdout cases with zero
 false accepts (1% error budget, one-sided 95% bound). Teacher labels can
-propose/shadow but never approve serving. Imported artifacts start inactive.
+propose/shadow but never approve serving. Imported artifacts start inactive
+and are bound to the exporting task's scope; exported artifacts contain the
+learned rule literals, which may be sensitive — handle them accordingly.
+`task.clear()` removes the task: the old handle then always misses (callback
+called exactly once) and the scope can be re-registered fresh.
 
 ## Build from source
 
@@ -57,5 +70,12 @@ pip install maturin
 maturin develop --release
 python -m unittest discover -s tests/python -v
 ```
+
+If the native module is already built in-tree (`python/zerocall/_native*.so`)
+but the package is not installed, run the Python tests and the synthetic
+benchmark with `PYTHONPATH=python` instead; without it they fail at import.
+The benchmark (`benchmarks/run_benchmark.py`) is synthetic mechanics only —
+a local stub callback on generated inputs — and is not evidence of real
+provider savings, latency, or accuracy.
 
 License: Apache-2.0. See `ZeroCall-CONSTITUTION.md` (ZC-CONST-001).
