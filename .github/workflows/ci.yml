@@ -1,20 +1,274 @@
 name: CI
-on: [push, pull_request]
+
+# Constitution Art. 10 pipeline; every gate is hard (no continue-on-error).
+# RG mapping: RG-01 accuracy (python tests + synthetic correctness asserts),
+# RG-02 rust quality/audit/license (rust + cargo-audit jobs), RG-03 >=70%
+# real net reduction (NOT measurable in CI: synthetic only, stays BLOCKED
+# until a real workload + provider budget exist; self-test asserts that),
+# RG-04 hit p95 < 1ms / RG-05 miss overhead p95 < 1ms (cargo bench +
+# synthetic benchmark asserts, mechanics evidence only), RG-06 wheel
+# < 2MiB/platform, RG-07 resources/RSS (measure_rss.py), RG-08 clean wheel
+# install outside the tree per CPython/platform, RG-09 security/privacy/
+# secret/license (audit + gitleaks + license gate + privacy tests),
+# RG-10 docs present (independent review remains BLOCKED outside CI),
+# RG-11 namespace/founder GO (no publish step exists; BLOCKED outside CI).
+# Release stays NO-GO until all RG gates pass on the exact candidate.
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+
+# Push runs only on main; branch work is verified once via its pull
+# request, so intermediate branch commits do not spam CI failure mail.
+# Least privilege: jobs only read the repository. No publishing anywhere.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  # Pinned tool versions (bump deliberately, with evidence, not by drift).
+  MATURIN_VERSION: "1.17.0"
+  CARGO_AUDIT_VERSION: "0.23.0"
+  GITLEAKS_VERSION: "8.30.1"
+
 jobs:
-  test:
+  rust:
+    name: rust (${{ matrix.os }})
     strategy:
+      # Report every OS; one failure must not cancel the others.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-        with: { components: "rustfmt, clippy" }
-      - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
+        with:
+          components: "rustfmt, clippy"
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: pip install maturin
-      - run: maturin develop --release --locked
-      - run: python -m unittest discover -s tests/python -v
+      # Art. 10: cargo bench runs (not just builds); hit/miss decide p95
+      # must stay under the RG-04/RG-05 1ms bound (1000us).
+      - name: cargo bench (hit/miss p95 < 1ms)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo bench --workspace --locked | tee bench.out
+          grep -E '^(hit|miss):' bench.out
+          awk '/^(hit|miss):/ { for (i = 1; i <= NF; i++) if ($i ~ /^p95=/) { v = substr($i, 5); sub(/us$/, "", v); if (v + 0 >= 1000) { print "FAIL bench p95 >= 1ms:", $0; bad = 1 } } } END { exit bad }' bench.out
+
+  python:
+    name: python (${{ matrix.os }}, ${{ matrix.python-version }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        # abi3-py310 wheel: one wheel tag (cp310-abi3) per OS, verified
+        # installed and tested on each interpreter below.
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: "rustfmt, clippy"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # Root-cause fix (run 51850017059, macOS job 160300386184):
+      # `maturin develop` requires an *active virtualenv* and fails when
+      # setup-python's bare interpreter is used. Create .venv and export
+      # VIRTUAL_ENV + PATH for all later steps, handling the Windows
+      # Scripts\ layout vs POSIX bin/. cygpath converts the Git-Bash POSIX
+      # path to a native Windows path so maturin/pip (native executables)
+      # see a VIRTUAL_ENV they understand.
+      - name: Create virtualenv for maturin develop
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv .venv
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            VENV_DIR="$(cygpath -w "$PWD/.venv")"
+            echo "VIRTUAL_ENV=$VENV_DIR" >> "$GITHUB_ENV"
+            echo "$VENV_DIR\\Scripts" >> "$GITHUB_PATH"
+          else
+            echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+            echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Verify venv is active and install maturin into it
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -c "import os, pathlib, sys; print('python:', sys.executable); print('prefix:', sys.prefix); assert pathlib.Path(sys.prefix).resolve() == pathlib.Path(os.environ['VIRTUAL_ENV']).resolve(), 'venv is not active'"
+          python -m pip install "maturin==${MATURIN_VERSION}"
+          maturin --version
+
+      - name: maturin develop (into the venv)
+        shell: bash
+        run: maturin develop --release --locked
+
+      - name: Python tests, example and benchmark harness (develop venv)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tests/python -v
+          python -m unittest discover -s benchmarks -p 'test_*.py' -v
+          python examples/invoice.py | tee example.out
+          grep -q "callback calls: 0" example.out
+          # Synthetic harness smoke test: must stay labelled NOT real
+          # evidence (RG-03 BLOCKED), with zero false accepts (RG-01).
+          python benchmarks/real_workload.py --self-test > self-test.json
+          python -c "import json; r = json.load(open('self-test.json')); assert r['synthetic'] is True and r['real_provider_evidence'] is False and r['rg03']['status'] == 'BLOCKED' and r['correctness']['false_accepts'] == 0 and r['latency']['hit']['p95_ms'] < 1.0"
+          python benchmarks/real_workload.py --check-dataset \
+            --dataset benchmarks/fixtures/real_workload_tiny.jsonl \
+            --schema-file benchmarks/fixtures/invoice_schema.json > /dev/null
+          # RG-01 accuracy + RG-04 hit p95 < 1ms + RG-05 miss overhead
+          # (miss p95 minus callback-only baseline p95) < 1ms, synthetic
+          # mechanics evidence only.
+          python benchmarks/run_benchmark.py --n 1000 --warmup 50 > synthetic.json
+          python - <<'PY'
+          import json
+          r = json.load(open('synthetic.json'))
+          assert r['synthetic'] is True and r['invariants_ok'] is True
+          for name, fam in r['families'].items():
+              hit, miss, base = fam['hit'], fam['miss'], fam['callback_only_baseline']
+              assert hit['correct'] == hit['n'] and hit['callback_calls'] == 0, name
+              assert miss['correct'] == miss['n'] and miss['callback_calls'] == miss['n'], name
+              assert hit['p95_ms'] < 1.0, (name, hit['p95_ms'])
+              assert miss['p95_ms'] - base['p95_ms'] < 1.0, (name, miss['p95_ms'], base['p95_ms'])
+              print(name, 'hit p95 ms', hit['p95_ms'], 'miss overhead p95 ms', miss['p95_ms'] - base['p95_ms'])
+          PY
+          # RG-07 resources/RSS measurement (synthetic, CI guard bound).
+          python scripts/measure_rss.py
+
+      - name: Build abi3 wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          maturin build --release --locked --interpreter python
+          ls -l target/wheels/
+          ls target/wheels/*cp310-abi3*.whl
+          # RG-06: every wheel for this platform must be < 2MiB.
+          python -c "import pathlib; wheels = sorted(pathlib.Path('target/wheels').glob('*.whl')); assert wheels, 'no wheel built'; [print(w.name, w.stat().st_size, 'bytes') for w in wheels]; assert all(w.stat().st_size < 2 * 1024 * 1024 for w in wheels), 'wheel >= 2MiB (RG-06)'"
+
+      # Install the wheel into a *clean* venv outside the source tree and
+      # run the tests/example from there, so a broken wheel cannot hide
+      # behind the in-tree package or the develop install.
+      - name: Install wheel in clean venv outside source and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            TEMP_DIR="$(cygpath -u "$RUNNER_TEMP")"
+            CLEAN_PY="$TEMP_DIR/zerocall-clean-venv/Scripts/python.exe"
+          else
+            TEMP_DIR="$RUNNER_TEMP"
+            CLEAN_PY="$TEMP_DIR/zerocall-clean-venv/bin/python"
+          fi
+          rm -rf "$TEMP_DIR/zerocall-clean-venv" "$TEMP_DIR/zerocall-clean-tests"
+          python -m venv "$TEMP_DIR/zerocall-clean-venv"
+          "$CLEAN_PY" -m pip install target/wheels/*.whl
+          mkdir -p "$TEMP_DIR/zerocall-clean-tests"
+          cp -r tests/python "$TEMP_DIR/zerocall-clean-tests/python-tests"
+          cp examples/invoice.py "$TEMP_DIR/zerocall-clean-tests/invoice.py"
+          cd "$TEMP_DIR/zerocall-clean-tests"
+          env -u PYTHONPATH -u VIRTUAL_ENV "$CLEAN_PY" -c "import pathlib, sys, zerocall; p = pathlib.Path(zerocall.__file__).resolve(); print('zerocall from:', p); assert str(pathlib.Path(sys.prefix).resolve()) in str(p), 'zerocall not imported from clean venv'"
+          env -u PYTHONPATH -u VIRTUAL_ENV "$CLEAN_PY" -m unittest discover -s python-tests -v
+          env -u PYTHONPATH -u VIRTUAL_ENV "$CLEAN_PY" invoice.py | tee example.out
+          grep -q "callback calls: 0" example.out
+
+      - name: Upload wheel artifact (CI evidence only, not a release)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: target/wheels/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  cargo-audit:
+    name: cargo audit + licenses (RG-02/RG-09)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # Pinned, from crates.io with its own lockfile. No piped installers.
+      - name: Install cargo-audit (pinned)
+        run: cargo install cargo-audit --locked --version "${CARGO_AUDIT_VERSION}"
+      - name: Audit Cargo.lock against RustSec advisories
+        run: cargo audit --deny warnings
+      - name: License gate (allowlisted SPDX only)
+        run: python scripts/check_licenses.py
+
+  secret-scan:
+    name: secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history, not just the tip commit
+          persist-credentials: false
+      # Official gitleaks action, pinned by exact version; the gitleaks
+      # binary version is pinned via GITLEAKS_VERSION above. Personal-account
+      # repos need no licence key; if this repo moves under an organisation,
+      # set the GITLEAKS_LICENSE secret (free key from gitleaks.io).
+      - uses: gitleaks/gitleaks-action@v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: ${{ env.GITLEAKS_VERSION }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          # Least-privilege token above is read-only, so PR commenting
+          # would fail; findings still fail the job and appear in the
+          # job summary. Also keeps notification mail down.
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+  docs:
+    name: docs present, no publish path (RG-10/RG-11 guards)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # RG-10 independent review and RG-11 namespace/founder GO cannot be
+      # satisfied by CI and remain BLOCKED; this job only guards that the
+      # docs exist, no publish step creeps in, and no gate is softened.
+      - name: Required docs exist; no publishing; no soft gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in README.md LICENSE SECURITY.md CONTRIBUTING.md \
+                   ZeroCall-CONSTITUTION.md docs/requirements-matrix.md \
+                   benchmarks/README.md; do
+            test -f "$f" || { echo "missing required doc: $f"; exit 1; }
+          done
+          if grep -RInE 'maturin publis[h]|twine uploa[d]|cargo publis[h]' .github/workflows/; then
+            echo "FAIL: publish step found; publishing needs founder GO (RG-11)"
+            exit 1
+          fi
+          if grep -RInE '^[[:space:]]*continue-on-err[o]r[[:space:]]*:' .github/workflows/; then
+            echo "FAIL: a soft gate was found; Art. 10 gates are hard"
+            exit 1
+          fi
+          echo "docs present; no publish path; all CI gates hard"
