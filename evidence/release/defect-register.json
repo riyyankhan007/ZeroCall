@@ -1,0 +1,95 @@
+{
+  "schema": "zerocall-defect-register/1",
+  "generated_at_utc": "2026-12-26T11:21:58Z",
+  "candidate_git_head": "51087e8645ce7738a9fdf08f96b3bfc6f2574758",
+  "working_tree_dirty": true,
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "machine": "x86_64",
+    "cpu_count": 4
+  },
+  "release_decision": "NO-GO",
+  "source": "docs/defect-register.md",
+  "defects": [
+    {
+      "id": "ZC-D01",
+      "defect": "Stale `Task` handles: mode cache, clear, resurrection after re-register",
+      "severity": "High",
+      "status": "FIXED_LOCAL (incarnation token all methods; CI pending)",
+      "constitution": "E10, L12, ZC-009"
+    },
+    {
+      "id": "ZC-D02",
+      "defect": "Shadow with stale/cross-task candidate raises before callback (0 calls)",
+      "severity": "Critical",
+      "status": "FIXED_LOCAL (route() callback exactly once; CI pending)",
+      "constitution": "E03, E05"
+    },
+    {
+      "id": "ZC-D03",
+      "defect": "Python owns routing/mode dispatch; two handles diverge",
+      "severity": "Medium",
+      "status": "FIXED_LOCAL (atomic Rust route(); CI pending)",
+      "constitution": "ZC-001, ZC-018"
+    },
+    {
+      "id": "ZC-D04",
+      "defect": "FFI `label_source=\"gold\"` defaults bypass ADR-010",
+      "severity": "Critical",
+      "status": "FIXED_LOCAL (required arg; CI pending)",
+      "constitution": "L05, L08, ZC-007"
+    },
+    {
+      "id": "ZC-D05",
+      "defect": "Requirements matrix: non-constitutional status vocab, stale identity",
+      "severity": "Medium",
+      "status": "FIXED_LOCAL (constitutional vocab; CI pending)",
+      "constitution": "Art. 1.5, Art. 11"
+    },
+    {
+      "id": "ZC-D06",
+      "defect": "Strict compare gaps: shadow denominators, benchmark `==`, subclasses",
+      "severity": "High",
+      "status": "FIXED_LOCAL (CI pending)",
+      "constitution": "E06, L04, P05"
+    },
+    {
+      "id": "ZC-D07",
+      "defect": "FFI fuzz absent; scope coercion, unwrap, allocation-before-limit",
+      "severity": "High",
+      "status": "FIXED_LOCAL (cargo-fuzz + FFI hardening; CI pending)",
+      "constitution": "P03, P06, E07"
+    },
+    {
+      "id": "ZC-D08",
+      "defect": "Soak/concurrency evidence thin; GIL-bound, no 32-worker/RSS-growth data",
+      "severity": "Medium",
+      "status": "OPEN (bounded soak only; multi-hour NOT_VERIFIED)",
+      "constitution": "P02, RG-07"
+    },
+    {
+      "id": "ZC-D09",
+      "defect": "Baseline inadequate: stub only, stale synthetic results file",
+      "severity": "High",
+      "status": "OPEN (RG-03 BLOCKED, real provider needed)",
+      "constitution": "ZC-014, RG-03/04/05"
+    },
+    {
+      "id": "ZC-D10",
+      "defect": "Callback semantics: surrogate/shadow raise pre-callback, kwargs, forged ids",
+      "severity": "Critical",
+      "status": "FIXED_LOCAL (CI pending)",
+      "constitution": "E03, E05, E07, E11"
+    },
+    {
+      "id": "ZC-D11",
+      "defect": "Miss explanations incomplete in SDK; stats denominators wrong",
+      "severity": "Medium",
+      "status": "FIXED_LOCAL (explain+kill switch+denominators; CI pending)",
+      "constitution": "E05, P05, Art. 5"
+    }
+  ],
+  "open_count": 11,
+  "note": "A defect closes only when its closure test passes on the exact candidate and is recorded in evidence/."
+}

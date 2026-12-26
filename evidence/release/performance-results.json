@@ -1,0 +1,170 @@
+{
+  "schema": "zerocall-performance-results/1",
+  "generated_at_utc": "2026-12-26T11:21:58Z",
+  "candidate_git_head": "51087e8645ce7738a9fdf08f96b3bfc6f2574758",
+  "working_tree_dirty": true,
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "machine": "x86_64",
+    "cpu_count": 4
+  },
+  "release_decision": "NO-GO",
+  "classification": "synthetic",
+  "perf_soak_latency": {
+    "hit": {
+      "n": 20000,
+      "p50_ms": 0.005358,
+      "p95_ms": 0.008092,
+      "p99_ms": 0.015343,
+      "min_ms": 0.005157,
+      "max_ms": 0.399228
+    },
+    "miss": {
+      "n": 20000,
+      "p50_ms": 0.004347,
+      "p95_ms": 0.00648,
+      "p99_ms": 0.012468,
+      "min_ms": 0.004127,
+      "max_ms": 0.201883
+    },
+    "baseline_stub_callback_only": {
+      "n": 20000,
+      "p50_ms": 0.000191,
+      "p95_ms": 0.000361,
+      "p99_ms": 0.000491,
+      "min_ms": 0.00018,
+      "max_ms": 0.115604
+    },
+    "baseline_manual_parser": {
+      "n": 20000,
+      "p50_ms": 0.001082,
+      "p95_ms": 0.001462,
+      "p99_ms": 0.001592,
+      "min_ms": 0.000681,
+      "max_ms": 1.32743
+    },
+    "baseline_exact_cache_repeated_pool": {
+      "n": 20000,
+      "p50_ms": 0.00038,
+      "p95_ms": 0.000531,
+      "p99_ms": 0.000671,
+      "min_ms": 0.00021,
+      "max_ms": 0.932639
+    }
+  },
+  "perf_soak_phases": [
+    {
+      "label": "hit@1",
+      "ops": 1000000,
+      "workers": 1,
+      "wall_seconds": 5.9947,
+      "ops_per_second": 166815,
+      "mean_us_per_op": 5.995,
+      "sampled_results_checked": 978,
+      "errors": [],
+      "rss_before_mib": 23.02,
+      "rss_after_mib": 23.13,
+      "rss_peak_sampled_mib": 23.07,
+      "rss_samples": 76,
+      "callback_calls": 0,
+      "stats_hits_delta": 1000000
+    },
+    {
+      "label": "miss@1",
+      "ops": 100000,
+      "workers": 1,
+      "wall_seconds": 0.4686,
+      "ops_per_second": 213390,
+      "mean_us_per_op": 4.686,
+      "sampled_results_checked": 99,
+      "errors": [],
+      "rss_before_mib": 23.13,
+      "rss_after_mib": 23.25,
+      "rss_peak_sampled_mib": 23.26,
+      "rss_samples": 6,
+      "callback_calls": 100000,
+      "stats_misses_delta": 100000
+    },
+    {
+      "label": "hit@8",
+      "ops": 1000000,
+      "workers": 8,
+      "wall_seconds": 6.09,
+      "ops_per_second": 164204,
+      "mean_us_per_op": 6.09,
+      "sampled_results_checked": 992,
+      "errors": [],
+      "rss_before_mib": 23.25,
+      "rss_after_mib": 23.34,
+      "rss_peak_sampled_mib": 23.44,
+      "rss_samples": 25,
+      "callback_calls": 0,
+      "stats_hits_delta": 1000000
+    },
+    {
+      "label": "miss@8",
+      "ops": 100000,
+      "workers": 8,
+      "wall_seconds": 0.5044,
+      "ops_per_second": 198249,
+      "mean_us_per_op": 5.044,
+      "sampled_results_checked": 112,
+      "errors": [],
+      "rss_before_mib": 23.34,
+      "rss_after_mib": 23.46,
+      "rss_peak_sampled_mib": 23.54,
+      "rss_samples": 3,
+      "callback_calls": 100000,
+      "stats_misses_delta": 100000
+    },
+    {
+      "label": "hit@32",
+      "ops": 1000000,
+      "workers": 32,
+      "wall_seconds": 6.3719,
+      "ops_per_second": 156940,
+      "mean_us_per_op": 6.372,
+      "sampled_results_checked": 1024,
+      "errors": [],
+      "rss_before_mib": 23.46,
+      "rss_after_mib": 23.64,
+      "rss_peak_sampled_mib": 24.11,
+      "rss_samples": 9,
+      "callback_calls": 0,
+      "stats_hits_delta": 1000000
+    },
+    {
+      "label": "miss@32",
+      "ops": 100000,
+      "workers": 32,
+      "wall_seconds": 0.4892,
+      "ops_per_second": 204416,
+      "mean_us_per_op": 4.892,
+      "sampled_results_checked": 160,
+      "errors": [],
+      "rss_before_mib": 23.64,
+      "rss_after_mib": 24.53,
+      "rss_peak_sampled_mib": 24.59,
+      "rss_samples": 2,
+      "callback_calls": 100000,
+      "stats_misses_delta": 100000
+    }
+  ],
+  "rss": {
+    "kind": "synthetic-rss-measurement",
+    "real_provider_evidence": false,
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "hits": 10000,
+    "hit_correct": 10000,
+    "hit_callback_calls": 0,
+    "misses": 1000,
+    "miss_callback_calls": 1000,
+    "rss_before_mib": null,
+    "rss_after_mib": null,
+    "peak_rss_mib": 14.12,
+    "max_rss_mib_guard": 256.0
+  },
+  "limits": "One host, synthetic layout, stub callback; reference-host and real-workload latency pending (RG-04/RG-05 not PASS)."
+}

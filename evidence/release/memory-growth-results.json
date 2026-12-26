@@ -1,0 +1,43 @@
+{
+  "schema": "zerocall-memory-growth-results/1",
+  "generated_at_utc": "2026-12-26T11:21:58Z",
+  "candidate_git_head": "51087e8645ce7738a9fdf08f96b3bfc6f2574758",
+  "working_tree_dirty": true,
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "machine": "x86_64",
+    "cpu_count": 4
+  },
+  "release_decision": "NO-GO",
+  "classification": "synthetic",
+  "status": "NOT_RUN",
+  "soak": null,
+  "perf_soak_soak": {
+    "requested_seconds": 10.0,
+    "ops": 1800000,
+    "chunks": 9,
+    "callback_calls": 0,
+    "stats_hits_delta": 1800000,
+    "rss_first_mib": 24.53,
+    "rss_last_mib": 24.86,
+    "rss_peak_sampled_mib": 24.95
+  },
+  "rss": {
+    "kind": "synthetic-rss-measurement",
+    "real_provider_evidence": false,
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "hits": 10000,
+    "hit_correct": 10000,
+    "hit_callback_calls": 0,
+    "misses": 1000,
+    "miss_callback_calls": 1000,
+    "rss_before_mib": null,
+    "rss_after_mib": null,
+    "peak_rss_mib": 14.12,
+    "max_rss_mib_guard": 256.0
+  },
+  "blocker": "run scripts/soak.py (multi-hour capable; bounded run does not prove multi-hour stability) and pass --soak-json",
+  "limits": "A bounded soak (minutes) bounds growth only over that window; multi-hour RG-07 evidence requires a multi-hour run on the exact candidate."
+}

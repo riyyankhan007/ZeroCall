@@ -1,0 +1,44 @@
+{
+  "schema": "zerocall-dataset-provenance/1",
+  "generated_at_utc": "2026-12-26T11:21:58Z",
+  "candidate_git_head": "51087e8645ce7738a9fdf08f96b3bfc6f2574758",
+  "working_tree_dirty": true,
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "machine": "x86_64",
+    "cpu_count": 4
+  },
+  "release_decision": "NO-GO",
+  "datasets": [
+    {
+      "path": "benchmarks/fixtures/real_workload_tiny.jsonl",
+      "exists": true,
+      "sha256": "2ecfd61aecf257aaf1064df5ec4a24d390ad591f40f6721223591ac0f236fd86",
+      "bytes": 1304
+    },
+    {
+      "path": "benchmarks/fixtures/invoice_schema.json",
+      "exists": true,
+      "sha256": "5e44debb3c384b3898c05b66ae77750b33bfc4ffbc0bfed64fcd037eced5a17b",
+      "bytes": 44
+    },
+    {
+      "path": "benchmarks/fixtures/stub_callback.py",
+      "exists": true,
+      "sha256": "25dfe156fbd743583a8eaefc2ffe960ce4d6c330baf5d8ed77a05827a97099b5",
+      "bytes": 476
+    },
+    {
+      "path": "benchmarks/workloads/results.json",
+      "exists": true,
+      "sha256": "e301b0aaa66e935db526143bf523806e67fc8eb06b969f6061d607307dd7c6da",
+      "bytes": 14543
+    }
+  ],
+  "real_dataset": {
+    "status": "BLOCKED",
+    "blocker": "no real repetitive workload with independent gold labels supplied; fixtures above are synthetic/generated and labelled as such"
+  },
+  "note": "Synthetic fixtures prove mechanics, never accuracy or net reduction on real traffic."
+}

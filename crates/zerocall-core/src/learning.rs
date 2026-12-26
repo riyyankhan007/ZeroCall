@@ -1,7 +1,7 @@
 use crate::compiler::validate_rule;
 use crate::dsl::{
-    Candidate, CandidateState, GRAMMAR_VERSION, Rule, Segment, candidate_digest, candidate_id,
-    rule_id, train_input_hash,
+    Candidate, CandidateState, GRAMMAR_VERSION, LearningDiagnostics, Rule, Segment,
+    candidate_digest, candidate_id, rule_id, train_input_hash,
 };
 use crate::policy::{
     Limits, MAX_CAPTURE_BYTES_CEILING, MAX_INPUT_BYTES_CEILING, MAX_RETAINED_BYTES_CEILING,
@@ -11,31 +11,51 @@ use crate::types::{Error, Example, FieldType, Result, Schema, Scope, Value, inva
 use crate::vm::{parse_canonical_i64, valid_token};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-fn align(schema: &Schema, ex: &Example, max_capture_bytes: usize) -> Option<Vec<Segment>> {
+/// Stable privacy-safe reason codes for unsupported training records.
+pub mod reason {
+    pub const VALUE_ABSENT: &str = "VALUE_ABSENT";
+    pub const AMBIGUOUS_ALIGNMENT: &str = "AMBIGUOUS_ALIGNMENT";
+    pub const UNSUPPORTED_VALUE: &str = "UNSUPPORTED_VALUE";
+    pub const OVER_LIMIT: &str = "OVER_LIMIT";
+    pub const OVERLAPPING_FIELDS: &str = "OVERLAPPING_FIELDS";
+    pub const ADJACENT_CAPTURES: &str = "ADJACENT_CAPTURES";
+    pub const INSUFFICIENT_SUPPORT: &str = "INSUFFICIENT_SUPPORT";
+    pub const RULE_REJECTED: &str = "RULE_REJECTED";
+    pub const REPRODUCTION_FAILED: &str = "REPRODUCTION_FAILED";
+}
+
+fn align(
+    schema: &Schema,
+    ex: &Example,
+    max_capture_bytes: usize,
+) -> std::result::Result<Vec<Segment>, &'static str> {
     // Find unique span for every field value; reject absent/duplicated/ambiguous.
     let mut spans: Vec<(usize, usize, String, FieldType)> = Vec::new();
     for f in &schema.fields {
-        let v = ex.output.get(&f.name)?;
+        let v = ex.output.get(&f.name).ok_or(reason::VALUE_ABSENT)?;
         let repr = v.repr();
         match (f.ty, v) {
             (FieldType::String, Value::String(s)) => {
                 if !valid_token(s) {
-                    return None;
+                    return Err(reason::UNSUPPORTED_VALUE);
                 }
             }
             (FieldType::Int, Value::Int(i)) => {
                 if parse_canonical_i64(&repr) != Some(*i) {
-                    return None;
+                    return Err(reason::UNSUPPORTED_VALUE);
                 }
             }
-            _ => return None,
+            _ => return Err(reason::UNSUPPORTED_VALUE),
         }
         if repr.len() > max_capture_bytes {
-            return None; // can never be captured under the configured limit
+            return Err(reason::OVER_LIMIT);
         }
         let occ: Vec<usize> = ex.input.match_indices(&repr).map(|(i, _)| i).collect();
+        if occ.is_empty() {
+            return Err(reason::VALUE_ABSENT);
+        }
         if occ.len() != 1 {
-            return None;
+            return Err(reason::AMBIGUOUS_ALIGNMENT);
         }
         // match_indices is non-overlapping: "aa" in "aaa" reports one hit but
         // also occurs at offset 1. Any second occurrence must start inside
@@ -49,7 +69,7 @@ fn align(schema: &Schema, ex: &Example, max_capture_bytes: usize) -> Option<Vec<
             if let Some(rel) = ex.input[occ[0] + 1..window_end].find(repr.as_str())
                 && occ[0] + 1 + rel < occ[0] + repr.len()
             {
-                return None;
+                return Err(reason::AMBIGUOUS_ALIGNMENT);
             }
         }
         spans.push((occ[0], occ[0] + repr.len(), f.name.clone(), f.ty));
@@ -57,7 +77,7 @@ fn align(schema: &Schema, ex: &Example, max_capture_bytes: usize) -> Option<Vec<
     spans.sort_by_key(|s| s.0);
     for w in spans.windows(2) {
         if w[0].1 > w[1].0 {
-            return None;
+            return Err(reason::OVERLAPPING_FIELDS);
         }
     }
     let mut segments = Vec::new();
@@ -68,7 +88,7 @@ fn align(schema: &Schema, ex: &Example, max_capture_bytes: usize) -> Option<Vec<
                 text: ex.input[pos..*start].to_string(),
             });
         } else if *start == pos && pos != 0 {
-            return None; // adjacent captures: ambiguous delimiter
+            return Err(reason::ADJACENT_CAPTURES);
         }
         segments.push(Segment::Capture {
             field: name.clone(),
@@ -82,7 +102,7 @@ fn align(schema: &Schema, ex: &Example, max_capture_bytes: usize) -> Option<Vec<
             text: ex.input[pos..].to_string(),
         });
     }
-    Some(segments)
+    Ok(segments)
 }
 
 /// Synthesize candidate rules from labeled examples. >=3 distinct supporting examples per rule.
@@ -143,12 +163,16 @@ pub fn synthesize(
     // Keyed by the segments themselves: no serialization step whose
     // failure could merge distinct layouts under one key.
     let mut groups: BTreeMap<Vec<Segment>, Vec<(String, crate::types::Output)>> = BTreeMap::new();
+    let mut unsupported_reasons: BTreeMap<String, usize> = BTreeMap::new();
     for ex in &distinct {
-        if let Some(segments) = align(schema, ex, max_capture_bytes) {
-            groups
+        match align(schema, ex, max_capture_bytes) {
+            Ok(segments) => groups
                 .entry(segments)
                 .or_default()
-                .push((ex.input.clone(), ex.output.clone()));
+                .push((ex.input.clone(), ex.output.clone())),
+            Err(code) => {
+                *unsupported_reasons.entry(code.to_string()).or_insert(0) += 1;
+            }
         }
     }
     if groups.len() > limits.max_candidates_per_fit {
@@ -156,8 +180,14 @@ pub fn synthesize(
     }
     let mut rules = Vec::new();
     let mut support = 0usize;
+    let mut rejected_rules = 0usize;
+    let mut per_rule_support: BTreeMap<String, usize> = BTreeMap::new();
     for (segments, inputs) in groups {
         if inputs.len() < 3 {
+            rejected_rules += 1;
+            *unsupported_reasons
+                .entry(reason::INSUFFICIENT_SUPPORT.to_string())
+                .or_insert(0) += inputs.len();
             continue;
         }
         let rule = Rule {
@@ -169,21 +199,33 @@ pub fn synthesize(
         // supporting example is dropped, not fatal: other layouts may still
         // be sound. If none survive, the fit is Insufficient below.
         if validate_rule(&rule, schema, limits).is_err() {
+            rejected_rules += 1;
+            *unsupported_reasons
+                .entry(reason::RULE_REJECTED.to_string())
+                .or_insert(0) += inputs.len();
             continue;
         }
         let reproduces = inputs.iter().all(|(input, expected)| {
             matches!(crate::vm::execute(&rule, input, limits), Some(out) if out == *expected)
         });
         if !reproduces {
+            rejected_rules += 1;
+            *unsupported_reasons
+                .entry(reason::REPRODUCTION_FAILED.to_string())
+                .or_insert(0) += inputs.len();
             continue;
         }
         support = support.saturating_add(inputs.len());
+        per_rule_support.insert(rule.id.clone(), inputs.len());
         rules.push(rule);
     }
     if rules.is_empty() {
-        return Err(Error::Insufficient(
-            "no layout with >=3 distinct supporting examples".into(),
-        ));
+        return Err(Error::Insufficient(format!(
+            "no layout with >=3 distinct supporting examples; diagnostics:              total={} distinct={} supported=0 unsupported={} reasons={unsupported_reasons:?}",
+            examples.len(),
+            distinct.len(),
+            distinct.len()
+        )));
     }
     // A candidate with more rules than the attempt budget could never serve
     // (execute_rules would always abstain), so cap at both limits.
@@ -206,6 +248,7 @@ pub fn synthesize(
         return Err(Error::Limit("compiled candidate over limit".into()));
     }
     rules.sort_by(|a, b| a.id.cmp(&b.id));
+    let candidate_rule_count = rules.len();
     // Provenance covers every distinct input presented to fit, not only
     // the supporting ones: non-supporting inputs were still seen by the
     // learner, so a holdout containing one is not independent evidence.
@@ -226,5 +269,21 @@ pub fn synthesize(
         state: CandidateState::Candidate,
         train_input_hashes,
         support,
+        diagnostics: LearningDiagnostics {
+            known: true,
+            total_records: examples.len(),
+            distinct_records: distinct.len(),
+            supported_records: support,
+            unsupported_records: distinct.len().saturating_sub(support),
+            training_coverage_percent: if distinct.is_empty() {
+                0.0
+            } else {
+                support as f64 * 100.0 / distinct.len() as f64
+            },
+            candidate_rules: candidate_rule_count,
+            rejected_rules,
+            unsupported_reasons,
+            per_rule_support,
+        },
     })
 }

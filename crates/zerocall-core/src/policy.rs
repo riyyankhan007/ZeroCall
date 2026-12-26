@@ -13,6 +13,9 @@ pub(crate) const MAX_RETAINED_EXAMPLES_CEILING: usize = 100_000;
 pub(crate) const MAX_RETAINED_BYTES_CEILING: usize = 256 * 1024 * 1024;
 /// Holdout size cap; also the largest approvable `min_holdout_accepted`.
 pub const MAX_HOLDOUT_EXAMPLES: usize = 100_000;
+/// Holdout total-byte cap (inputs + output reprs), enforced in core and
+/// pre-checked at the FFI boundary before conversion allocates.
+pub const MAX_HOLDOUT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

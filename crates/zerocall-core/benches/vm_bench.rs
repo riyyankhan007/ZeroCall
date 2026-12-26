@@ -32,13 +32,13 @@ fn main() {
     let train: Vec<_> = (0..3)
         .map(|i| ex(format!("INV-{}", 1000 + i), 70000 + i))
         .collect();
-    let c = e.fit(&scope, &train).unwrap();
+    let c = e.fit(&scope, 1, &train).unwrap();
     let holdout: Vec<_> = (0..299)
         .map(|i| ex(format!("INV-{}", 9000 + i), 500 + i))
         .collect();
-    let r = e.evaluate(&scope, &c.id, &holdout).unwrap();
-    e.approve(&scope, &c.id, &r.id).unwrap();
-    e.set_mode(&scope, Mode::Serve).unwrap();
+    let r = e.evaluate(&scope, 1, &c.id, &holdout).unwrap();
+    e.approve(&scope, 1, &c.id, &r.id).unwrap();
+    e.set_mode(&scope, 1, Mode::Serve).unwrap();
 
     for (label, input) in [
         ("hit", "Invoice: INV-424242\nAmount paise: 123456\n"),
@@ -48,7 +48,7 @@ fn main() {
         let mut times = Vec::with_capacity(n);
         for _ in 0..n {
             let t = Instant::now();
-            std::hint::black_box(e.decide(&scope, input));
+            std::hint::black_box(e.decide(&scope, 1, input));
             times.push(t.elapsed().as_nanos());
         }
         times.sort_unstable();

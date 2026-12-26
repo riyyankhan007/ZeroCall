@@ -15,7 +15,9 @@ class ZeroCallError(ValueError):
 class Schema(dict):
     """Fixed output schema: {"invoice_id": "string", "amount_paise": "int"}."""
     def __init__(self, fields: Mapping[str, str]):
-        if not isinstance(fields, Mapping):
+        # Exact-type policy: a plain dict or a Schema; dict subclasses
+        # and str subclasses for names/types are rejected, not coerced.
+        if type(fields) not in (dict, Schema):
             raise ZeroCallError(
                 'schema must be a mapping like {"invoice_id": "string", "amount_paise": "int"}')
         super().__init__(fields)
@@ -24,9 +26,9 @@ class Schema(dict):
         if len(self) > 16:
             raise ZeroCallError("schema exceeds 16 fields")
         for k, v in self.items():
-            if not isinstance(k, str) or not k:
+            if type(k) is not str or not k:
                 raise ZeroCallError(f"invalid field name {k!r}")
-            if v not in ("string", "int"):
+            if type(v) is not str or v not in ("string", "int"):
                 raise ZeroCallError(f"unsupported field type {v!r}; only string/int in v0.1")
 
 class Policy:
@@ -36,14 +38,14 @@ class Policy:
 
     def __init__(self, mode: Mode = "off", max_input_bytes: int = 65536,
                  retain_observed: bool = False):
-        if mode not in ("off", "observe", "shadow", "serve"):
+        if type(mode) is not str or mode not in ("off", "observe", "shadow", "serve"):
             raise ZeroCallError(f"unknown mode {mode!r}; expected one of: off, observe, shadow, serve")
-        if isinstance(max_input_bytes, bool) or not isinstance(max_input_bytes, int):
-            raise ZeroCallError("max_input_bytes must be an int (bool is not int)")
+        if type(max_input_bytes) is not int:
+            raise ZeroCallError("max_input_bytes must be an exact int (bool/subclasses are not int)")
         if not 1 <= max_input_bytes <= 1_048_576:
             raise ZeroCallError("max_input_bytes must be in 1..=1048576")
-        if not isinstance(retain_observed, bool):
-            raise ZeroCallError("retain_observed must be bool")
+        if type(retain_observed) is not bool:
+            raise ZeroCallError("retain_observed must be an exact bool")
         self.mode = mode
         self.max_input_bytes = max_input_bytes
         # Raw example retention requires explicit opt-in, separate from observe mode.

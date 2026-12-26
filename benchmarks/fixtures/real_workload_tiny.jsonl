@@ -1,0 +1,10 @@
+{"input": "Invoice: INV-1001\nAmount paise: 45000\n", "expected": {"invoice_id": "INV-1001", "amount_paise": 45000}, "split": "train"}
+{"input": "Invoice: INV-1002\nAmount paise: 66000\n", "expected": {"invoice_id": "INV-1002", "amount_paise": 66000}, "split": "train"}
+{"input": "Invoice: INV-1003\nAmount paise: 12000\n", "expected": {"invoice_id": "INV-1003", "amount_paise": 12000}, "split": "train"}
+{"input": "Invoice: INV-9000\nAmount paise: 1000\n", "expected": {"invoice_id": "INV-9000", "amount_paise": 1000}, "split": "holdout"}
+{"input": "Invoice: INV-9001\nAmount paise: 1001\n", "expected": {"invoice_id": "INV-9001", "amount_paise": 1001}, "split": "holdout"}
+{"input": "Invoice: INV-9002\nAmount paise: 1002\n", "expected": {"invoice_id": "INV-9002", "amount_paise": 1002}, "split": "holdout"}
+{"input": "Invoice: INV-9042\nAmount paise: 75600\n", "expected": {"invoice_id": "INV-9042", "amount_paise": 75600}, "split": "live"}
+{"input": "Invoice: INV-9043\nAmount paise: 75601\n", "expected": {"invoice_id": "INV-9043", "amount_paise": 75601}, "split": "live"}
+{"input": "unrecognised format A\n", "expected": {"invoice_id": "UNKNOWN", "amount_paise": -1}, "split": "live"}
+{"input": "unrecognised format B\n", "expected": {"invoice_id": "UNKNOWN", "amount_paise": -1}, "split": "live"}

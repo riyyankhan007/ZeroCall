@@ -1,0 +1,163 @@
+{
+  "kind": "synthetic-mechanics-only",
+  "synthetic": true,
+  "real_provider_evidence": false,
+  "note": "Local stub callback, generated inputs. Not evidence of real provider savings, latency, or accuracy (ZC-014/RG-03 BLOCKED).",
+  "seed": 0,
+  "n_per_phase": 10000,
+  "warmup": 200,
+  "percentile_method": "nearest-rank",
+  "comparison": "strict schema-aware (strict_compare.py)",
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "python": "3.12.3",
+    "cpu_count": 4,
+    "zerocall_version": "0.1.0",
+    "git_commit": "ca5ef9ca1585fd272925b6d245b470214e509ef5"
+  },
+  "invariants_ok": true,
+  "families": {
+    "invoice": {
+      "hit": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 0,
+        "p50_ms": 0.005318,
+        "p95_ms": 0.005488,
+        "p99_ms": 0.013721,
+        "min_ms": 0.005128,
+        "max_ms": 0.171978,
+        "expected_callback_calls": 0
+      },
+      "miss": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.003936,
+        "p95_ms": 0.004046,
+        "p99_ms": 0.00663,
+        "min_ms": 0.003815,
+        "max_ms": 0.170476,
+        "expected_callback_calls": 10000
+      },
+      "callback_only_baseline": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.000221,
+        "p95_ms": 0.000241,
+        "p99_ms": 0.000261,
+        "min_ms": 0.0002,
+        "max_ms": 0.016034
+      },
+      "engine_stats": {
+        "hits": 10200,
+        "misses": 10000,
+        "conflicts": 0,
+        "generation": 1,
+        "active_candidate": "cand-c9ee4f0cb33014f38dd64d2c4d92154b"
+      }
+    },
+    "log": {
+      "hit": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 0,
+        "p50_ms": 0.005067,
+        "p95_ms": 0.005208,
+        "p99_ms": 0.01348,
+        "min_ms": 0.004897,
+        "max_ms": 0.109124,
+        "expected_callback_calls": 0
+      },
+      "miss": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.003796,
+        "p95_ms": 0.003926,
+        "p99_ms": 0.007482,
+        "min_ms": 0.003675,
+        "max_ms": 0.043305,
+        "expected_callback_calls": 10000
+      },
+      "callback_only_baseline": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.00023,
+        "p95_ms": 0.000241,
+        "p99_ms": 0.000261,
+        "min_ms": 0.000201,
+        "max_ms": 0.008853
+      },
+      "engine_stats": {
+        "hits": 10200,
+        "misses": 10000,
+        "conflicts": 0,
+        "generation": 1,
+        "active_candidate": "cand-5ad737104f7c5ead983eb3cb8ab7e2da"
+      }
+    },
+    "support": {
+      "hit": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 0,
+        "p50_ms": 0.005218,
+        "p95_ms": 0.005358,
+        "p99_ms": 0.0131,
+        "min_ms": 0.005048,
+        "max_ms": 0.073951,
+        "expected_callback_calls": 0
+      },
+      "miss": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.004006,
+        "p95_ms": 0.004146,
+        "p99_ms": 0.004427,
+        "min_ms": 0.003796,
+        "max_ms": 0.16027,
+        "expected_callback_calls": 10000
+      },
+      "callback_only_baseline": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.000221,
+        "p95_ms": 0.00024,
+        "p99_ms": 0.00026,
+        "min_ms": 0.0002,
+        "max_ms": 0.009524
+      },
+      "engine_stats": {
+        "hits": 10200,
+        "misses": 10000,
+        "conflicts": 0,
+        "generation": 1,
+        "active_candidate": "cand-cc3ba063ce01f48a281ee6e2e2c7679c"
+      }
+    }
+  }
+}

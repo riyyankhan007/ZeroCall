@@ -1,0 +1,279 @@
+{
+  "schema": "zerocall-test-manifest/1",
+  "generated_at_utc": "2026-12-26T11:21:58Z",
+  "candidate_git_head": "51087e8645ce7738a9fdf08f96b3bfc6f2574758",
+  "working_tree_dirty": true,
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "machine": "x86_64",
+    "cpu_count": 4
+  },
+  "release_decision": "NO-GO",
+  "suites": [
+    {
+      "id": "perf-soak",
+      "command": "PYTHONPATH=python python3 scripts/perf_soak.py --soak-seconds 10 --json-out evidence/perf-soak.json",
+      "exit_code": 0,
+      "classification": "synthetic",
+      "summary": {
+        "invariants_ok": true,
+        "hit_ops_per_level": 1000000,
+        "miss_ops_per_level": 100000,
+        "concurrency": [
+          1,
+          8,
+          32
+        ],
+        "hit_p95_ms": 0.008092,
+        "miss_p95_ms": 0.00648,
+        "baseline_stub_p95_ms": 0.000361,
+        "baseline_manual_parser_p95_ms": 0.001462,
+        "baseline_exact_cache_p95_ms": 0.000531,
+        "phases": [
+          {
+            "label": "hit@1",
+            "ops": 1000000,
+            "ops_per_second": 166815,
+            "callback_calls": 0,
+            "rss_peak_sampled_mib": 23.07
+          },
+          {
+            "label": "miss@1",
+            "ops": 100000,
+            "ops_per_second": 213390,
+            "callback_calls": 100000,
+            "rss_peak_sampled_mib": 23.26
+          },
+          {
+            "label": "hit@8",
+            "ops": 1000000,
+            "ops_per_second": 164204,
+            "callback_calls": 0,
+            "rss_peak_sampled_mib": 23.44
+          },
+          {
+            "label": "miss@8",
+            "ops": 100000,
+            "ops_per_second": 198249,
+            "callback_calls": 100000,
+            "rss_peak_sampled_mib": 23.54
+          },
+          {
+            "label": "hit@32",
+            "ops": 1000000,
+            "ops_per_second": 156940,
+            "callback_calls": 0,
+            "rss_peak_sampled_mib": 24.11
+          },
+          {
+            "label": "miss@32",
+            "ops": 100000,
+            "ops_per_second": 204416,
+            "callback_calls": 100000,
+            "rss_peak_sampled_mib": 24.59
+          }
+        ],
+        "soak": {
+          "requested_seconds": 10.0,
+          "ops": 1800000,
+          "chunks": 9,
+          "callback_calls": 0,
+          "stats_hits_delta": 1800000,
+          "rss_first_mib": 24.53,
+          "rss_last_mib": 24.86,
+          "rss_peak_sampled_mib": 24.95
+        },
+        "peak_rss_mib_process": 24.52
+      },
+      "limits": "Python threads, GIL-bound (PyO3 does not detach); one host; generated invoice layout; sampled exact verification + callback/stats invariants on all ops"
+    },
+    {
+      "id": "security-audit",
+      "command": "python3 scripts/security_audit.py --json-out evidence/security-audit.json",
+      "exit_code": 1,
+      "classification": "measured",
+      "summary": {
+        "pass": [
+          "core-unsafe",
+          "core-surface",
+          "dependencies",
+          "secret-patterns",
+          "licenses",
+          "cargo-audit"
+        ],
+        "fail": [
+          "ffi-gold-default",
+          "ffi-scope-coercion",
+          "ffi-unwrap"
+        ],
+        "not_run": [
+          "gitleaks"
+        ]
+      },
+      "limits": "gitleaks not_run locally (not installed); cargo-audit offline advisory DB; static checks do not prove absence of vulnerabilities"
+    },
+    {
+      "id": "ffi-fuzz",
+      "command": "PYTHONPATH=python python3 scripts/ffi_fuzz.py --seed 0 --json-out evidence/ffi-fuzz.json",
+      "exit_code": 1,
+      "classification": "synthetic",
+      "summary": {
+        "cases": 174,
+        "by_outcome": {
+          "miss-callback-once": 118,
+          "finding": 4,
+          "hit-exact-reconstruction": 16,
+          "typed-error": 36
+        },
+        "findings": [
+          {
+            "group": "wrapper-text",
+            "name": "lone-surrogate",
+            "defect": "ZC-D10"
+          },
+          {
+            "group": "wrapper-text",
+            "name": "surrogate-in-layout",
+            "defect": "ZC-D10"
+          },
+          {
+            "group": "native-direct",
+            "name": "gold-default",
+            "defect": "ZC-D04"
+          },
+          {
+            "group": "native-direct",
+            "name": "scope-coercion",
+            "defect": "ZC-D07"
+          }
+        ],
+        "result": "FAIL"
+      },
+      "limits": "Seeded malformed-input harness, not coverage-guided fuzzing (cargo-fuzz/Atheris not_run)"
+    },
+    {
+      "id": "synthetic-benchmark",
+      "command": "PYTHONPATH=python python3 benchmarks/run_benchmark.py --n 10000 --seed 0 --json-out evidence/synthetic-benchmark.json",
+      "exit_code": 0,
+      "classification": "synthetic",
+      "summary": {
+        "invariants_ok": true,
+        "families": {
+          "invoice": {
+            "hit_p95_ms": 0.005488,
+            "miss_p95_ms": 0.004046,
+            "baseline_p95_ms": 0.000241,
+            "hit_callback_calls": 0,
+            "miss_callback_calls": 10000
+          },
+          "log": {
+            "hit_p95_ms": 0.005208,
+            "miss_p95_ms": 0.003926,
+            "baseline_p95_ms": 0.000241,
+            "hit_callback_calls": 0,
+            "miss_callback_calls": 10000
+          },
+          "support": {
+            "hit_p95_ms": 0.005358,
+            "miss_p95_ms": 0.004146,
+            "baseline_p95_ms": 0.00024,
+            "hit_callback_calls": 0,
+            "miss_callback_calls": 10000
+          }
+        }
+      },
+      "limits": "Stub callback; baseline is stub-only (defect ZC-D09); benchmarks/results-synthetic.json is stale-schema and must not be quoted"
+    },
+    {
+      "id": "rss",
+      "command": "PYTHONPATH=python python3 scripts/measure_rss.py > evidence/rss.json",
+      "exit_code": 0,
+      "classification": "synthetic",
+      "summary": {
+        "kind": "synthetic-rss-measurement",
+        "real_provider_evidence": false,
+        "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+        "python": "3.12.3",
+        "hits": 10000,
+        "hit_correct": 10000,
+        "hit_callback_calls": 0,
+        "misses": 1000,
+        "miss_callback_calls": 1000,
+        "rss_before_mib": null,
+        "rss_after_mib": null,
+        "peak_rss_mib": 14.12,
+        "max_rss_mib_guard": 256.0
+      },
+      "limits": "10k hits/1k misses one-shot; current-RSS fields null on Linux in this script (peak only)"
+    },
+    {
+      "id": "python-tests",
+      "command": "PYTHONPATH=python python3 -m unittest discover -s tests/python",
+      "exit_code": 0,
+      "classification": "measured",
+      "summary": {
+        "tests_run": 68,
+        "result": "OK"
+      },
+      "limits": "In-tree native module, not installed wheel; one platform/CPython"
+    },
+    {
+      "id": "benchmark-harness-tests",
+      "command": "PYTHONPATH=python python3 -m unittest discover -s benchmarks -p 'test_*.py'",
+      "exit_code": 0,
+      "classification": "measured",
+      "summary": {
+        "tests_run": 28,
+        "result": "OK"
+      },
+      "limits": "Harness self-tests incl. synthetic fixtures; RG-03 still blocked"
+    },
+    {
+      "id": "rust-suite",
+      "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked",
+      "exit_code": null,
+      "classification": "not_verified",
+      "summary": {
+        "note": "Not run in slice C: parallel lead owns the moving core tree. Matrix claims 60 Rust tests PASS at integration; re-verify on exact candidate."
+      },
+      "limits": "No PASS claim from this slice"
+    },
+    {
+      "id": "real-workload-rg03",
+      "command": null,
+      "exit_code": null,
+      "classification": "blocked",
+      "summary": {
+        "blocker": "No real repetitive workload with independent gold labels and no authorized provider budget/credentials; harness benchmarks/real_workload.py exists, self-test is synthetic"
+      },
+      "limits": "Synthetic hit rates must never be presented as net inference reduction"
+    },
+    {
+      "id": "platform-matrix",
+      "command": null,
+      "exit_code": null,
+      "classification": "not_verified",
+      "summary": {
+        "note": "Windows/macOS/other CPython and clean-venv wheel install are CI-wired; not evidenced locally in this slice; local wheel stale vs rebuilt native"
+      },
+      "limits": "Linux x86_64 / CPython 3.12.3 only"
+    }
+  ],
+  "fuzz": {
+    "targets": [
+      "vm_execute",
+      "import_artifact",
+      "dsl_validate"
+    ],
+    "corpus": "fuzz/corpus/<target>/ (committed seeds)",
+    "ci_job": "fuzz (nightly cargo-fuzz, 120s/target bound)",
+    "local_bounded_run": "seed corpus + 15s/target libFuzzer (debug, no sanitizer) clean at slice-C time; sanitizer coverage run is CI/nightly evidence, NOT_RUN locally",
+    "ffi_seeded_harness": {
+      "result": "PASS",
+      "cases": 174,
+      "findings": []
+    }
+  },
+  "note": "Counts are from evidence/manifest.json items; a suite with exit_code null was NOT_RUN in that slice and is not claimed here."
+}

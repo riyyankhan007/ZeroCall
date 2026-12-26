@@ -1,0 +1,521 @@
+{
+  "kind": "generated-workload-families-mechanics-only",
+  "synthetic_data": true,
+  "external_dataset": null,
+  "data_licence": "none required: generated in families.py",
+  "real_provider_evidence": false,
+  "rg03_status": "BLOCKED (no real dataset/provider)",
+  "seed": 20261226,
+  "comparison": "strict schema-aware (../strict_compare.py)",
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": "AMD EPYC 9D25 126-Core Processor",
+    "cpu_count": 4,
+    "python": "3.12.3",
+    "zerocall_version": "0.1.0",
+    "zerocall_package_path": "/home/hatch/workspace/zerocall/python/zerocall/__init__.py",
+    "native_sha256": {
+      "_native.abi3.so": "6394b9613efe6e16cb8ccbfc3ca9427f72f8ead76107b8b0e1b159577b7858c5"
+    },
+    "git_commit": "ca5ef9ca1585fd272925b6d245b470214e509ef5",
+    "peak_rss_mib": 37.0
+  },
+  "families": [
+    {
+      "family": "log_extraction",
+      "schema": {
+        "request_id": "string",
+        "service": "string",
+        "region": "string",
+        "status_code": "int",
+        "duration_us": "int",
+        "bytes_sent": "int"
+      },
+      "seed": 20261226,
+      "dataset": {
+        "train": 90,
+        "holdout": 960,
+        "serve_unseen": 10000,
+        "serve_mix": {
+          "known": 8000,
+          "new_format": 1000,
+          "corrupted": 1000
+        },
+        "exact_input_dedup_across_splits": true
+      },
+      "exact_cache_baseline": {
+        "cache_entries_train_plus_holdout": 1050,
+        "serve_hits": 0,
+        "serve_correct": 0,
+        "serve_misses_would_call_provider": 10000,
+        "latency_lookup": {
+          "n": 10000,
+          "p50_ms": 0.0001,
+          "p95_ms": 0.0002,
+          "p99_ms": 0.0004,
+          "mean_ms": 0.0002
+        },
+        "note": "unseen values by construction; exact cache cannot compute new outputs"
+      },
+      "handwritten_regex_baseline": {
+        "correct": 8000,
+        "incorrect": 0,
+        "abstained": 2000,
+        "by_kind": {
+          "known": {
+            "n": 8000,
+            "correct": 8000,
+            "incorrect": 0,
+            "abstained": 0
+          },
+          "new-format": {
+            "n": 1000,
+            "correct": 0,
+            "incorrect": 0,
+            "abstained": 1000
+          },
+          "corrupted": {
+            "n": 1000,
+            "correct": 0,
+            "incorrect": 0,
+            "abstained": 1000
+          }
+        },
+        "latency": {
+          "n": 10000,
+          "p50_ms": 0.0033,
+          "p95_ms": 0.006,
+          "p99_ms": 0.0114,
+          "mean_ms": 0.0037
+        },
+        "note": "anchored patterns for the 3 known formats only; abstains on new/corrupted (a human would then pay for a provider call or write more patterns)"
+      },
+      "zerocall": {
+        "candidate_rules": 3,
+        "candidate_support": 90,
+        "fit_ms": 1.301,
+        "holdout": {
+          "total": 960,
+          "accepted_correct": 960,
+          "accepted_incorrect": 0,
+          "abstained": 0,
+          "meets_default_policy": true,
+          "error_upper_bound_95": 0.003115690582214503,
+          "duration_ms": 6.681
+        },
+        "approved": true,
+        "hits": 8000,
+        "misses": 2000,
+        "hit_correct": 8000,
+        "hit_incorrect": 0,
+        "miss_correct": 2000,
+        "miss_incorrect": 0,
+        "failures": 0,
+        "by_kind": {
+          "known": {
+            "n": 8000,
+            "hits": 8000,
+            "misses": 0,
+            "correct": 8000,
+            "incorrect": 0
+          },
+          "new-format": {
+            "n": 1000,
+            "hits": 0,
+            "misses": 1000,
+            "correct": 1000,
+            "incorrect": 0
+          },
+          "corrupted": {
+            "n": 1000,
+            "hits": 0,
+            "misses": 1000,
+            "correct": 1000,
+            "incorrect": 0
+          }
+        },
+        "serve_callback_calls": 2000,
+        "false_accepts": 0,
+        "audit": {
+          "n": 200,
+          "agree_with_served": 200,
+          "callback_calls": 200
+        },
+        "latency_hit": {
+          "n": 8000,
+          "p50_ms": 0.0086,
+          "p95_ms": 0.0119,
+          "p99_ms": 0.0219,
+          "mean_ms": 0.0098
+        },
+        "latency_miss_incl_simulated_callback": {
+          "n": 2000,
+          "p50_ms": 0.0166,
+          "p95_ms": 0.0242,
+          "p99_ms": 0.0368,
+          "mean_ms": 0.0185
+        },
+        "accounting": {
+          "baseline_provider_calls_serve": 10000,
+          "actual_callback_calls_misses_plus_audit": 2200,
+          "valid": true,
+          "net_calls_saved_serve_phase": 7800,
+          "net_reduction_pct_serve_phase": 78.0,
+          "hypothetical_label_calls_train_plus_holdout": 1050,
+          "net_reduction_pct_incl_labels": 67.5
+        },
+        "engine_stats": {
+          "mode": "serve",
+          "generation": 1,
+          "active_candidate": "cand-186e9c3b1bd55eaba76aaa3a9071026d",
+          "hits": 8000,
+          "misses": 2000,
+          "conflicts": 0,
+          "fits": 1,
+          "evaluations": 1,
+          "approvals": 1,
+          "disables": 0,
+          "rollbacks": 0,
+          "observed": 0,
+          "retained_examples": 0,
+          "shadow_compared": 0,
+          "shadow_agree": 0,
+          "shadow_disagree": 0,
+          "shadow_abstain": 0,
+          "candidates": 1
+        }
+      }
+    },
+    {
+      "family": "ecommerce_normalization",
+      "schema": {
+        "sku": "string",
+        "category": "string",
+        "warehouse": "string",
+        "price_paise": "int",
+        "stock_units": "int",
+        "weight_grams": "int"
+      },
+      "seed": 20261227,
+      "dataset": {
+        "train": 90,
+        "holdout": 960,
+        "serve_unseen": 10000,
+        "serve_mix": {
+          "known": 8000,
+          "new_format": 1000,
+          "corrupted": 1000
+        },
+        "exact_input_dedup_across_splits": true
+      },
+      "exact_cache_baseline": {
+        "cache_entries_train_plus_holdout": 1050,
+        "serve_hits": 0,
+        "serve_correct": 0,
+        "serve_misses_would_call_provider": 10000,
+        "latency_lookup": {
+          "n": 10000,
+          "p50_ms": 0.0001,
+          "p95_ms": 0.0002,
+          "p99_ms": 0.0003,
+          "mean_ms": 0.0001
+        },
+        "note": "unseen values by construction; exact cache cannot compute new outputs"
+      },
+      "handwritten_regex_baseline": {
+        "correct": 8000,
+        "incorrect": 0,
+        "abstained": 2000,
+        "by_kind": {
+          "known": {
+            "n": 8000,
+            "correct": 8000,
+            "incorrect": 0,
+            "abstained": 0
+          },
+          "corrupted": {
+            "n": 1000,
+            "correct": 0,
+            "incorrect": 0,
+            "abstained": 1000
+          },
+          "new-format": {
+            "n": 1000,
+            "correct": 0,
+            "incorrect": 0,
+            "abstained": 1000
+          }
+        },
+        "latency": {
+          "n": 10000,
+          "p50_ms": 0.0032,
+          "p95_ms": 0.0034,
+          "p99_ms": 0.0042,
+          "mean_ms": 0.0029
+        },
+        "note": "anchored patterns for the 3 known formats only; abstains on new/corrupted (a human would then pay for a provider call or write more patterns)"
+      },
+      "zerocall": {
+        "candidate_rules": 3,
+        "candidate_support": 90,
+        "fit_ms": 1.159,
+        "holdout": {
+          "total": 960,
+          "accepted_correct": 960,
+          "accepted_incorrect": 0,
+          "abstained": 0,
+          "meets_default_policy": true,
+          "error_upper_bound_95": 0.003115690582214503,
+          "duration_ms": 6.448
+        },
+        "approved": true,
+        "hits": 8000,
+        "misses": 2000,
+        "hit_correct": 8000,
+        "hit_incorrect": 0,
+        "miss_correct": 2000,
+        "miss_incorrect": 0,
+        "failures": 0,
+        "by_kind": {
+          "known": {
+            "n": 8000,
+            "hits": 8000,
+            "misses": 0,
+            "correct": 8000,
+            "incorrect": 0
+          },
+          "corrupted": {
+            "n": 1000,
+            "hits": 0,
+            "misses": 1000,
+            "correct": 1000,
+            "incorrect": 0
+          },
+          "new-format": {
+            "n": 1000,
+            "hits": 0,
+            "misses": 1000,
+            "correct": 1000,
+            "incorrect": 0
+          }
+        },
+        "serve_callback_calls": 2000,
+        "false_accepts": 0,
+        "audit": {
+          "n": 200,
+          "agree_with_served": 200,
+          "callback_calls": 200
+        },
+        "latency_hit": {
+          "n": 8000,
+          "p50_ms": 0.0097,
+          "p95_ms": 0.0234,
+          "p99_ms": 0.034,
+          "mean_ms": 0.0131
+        },
+        "latency_miss_incl_simulated_callback": {
+          "n": 2000,
+          "p50_ms": 0.0226,
+          "p95_ms": 0.0464,
+          "p99_ms": 0.069,
+          "mean_ms": 0.0294
+        },
+        "accounting": {
+          "baseline_provider_calls_serve": 10000,
+          "actual_callback_calls_misses_plus_audit": 2200,
+          "valid": true,
+          "net_calls_saved_serve_phase": 7800,
+          "net_reduction_pct_serve_phase": 78.0,
+          "hypothetical_label_calls_train_plus_holdout": 1050,
+          "net_reduction_pct_incl_labels": 67.5
+        },
+        "engine_stats": {
+          "mode": "serve",
+          "generation": 1,
+          "active_candidate": "cand-9fb3c4e9b661845d8e32b71ba13f5b1e",
+          "hits": 8000,
+          "misses": 2000,
+          "conflicts": 0,
+          "fits": 1,
+          "evaluations": 1,
+          "approvals": 1,
+          "disables": 0,
+          "rollbacks": 0,
+          "observed": 0,
+          "retained_examples": 0,
+          "shadow_compared": 0,
+          "shadow_agree": 0,
+          "shadow_disagree": 0,
+          "shadow_abstain": 0,
+          "candidates": 1
+        }
+      }
+    },
+    {
+      "family": "web_operational",
+      "schema": {
+        "event_id": "string",
+        "service": "string",
+        "environment": "string",
+        "build_number": "int",
+        "cpu_millicores": "int",
+        "memory_mib": "int"
+      },
+      "seed": 20261228,
+      "dataset": {
+        "train": 90,
+        "holdout": 960,
+        "serve_unseen": 10000,
+        "serve_mix": {
+          "known": 8000,
+          "new_format": 1000,
+          "corrupted": 1000
+        },
+        "exact_input_dedup_across_splits": true
+      },
+      "exact_cache_baseline": {
+        "cache_entries_train_plus_holdout": 1050,
+        "serve_hits": 0,
+        "serve_correct": 0,
+        "serve_misses_would_call_provider": 10000,
+        "latency_lookup": {
+          "n": 10000,
+          "p50_ms": 0.0001,
+          "p95_ms": 0.0002,
+          "p99_ms": 0.0004,
+          "mean_ms": 0.0002
+        },
+        "note": "unseen values by construction; exact cache cannot compute new outputs"
+      },
+      "handwritten_regex_baseline": {
+        "correct": 8000,
+        "incorrect": 0,
+        "abstained": 2000,
+        "by_kind": {
+          "known": {
+            "n": 8000,
+            "correct": 8000,
+            "incorrect": 0,
+            "abstained": 0
+          },
+          "corrupted": {
+            "n": 1000,
+            "correct": 0,
+            "incorrect": 0,
+            "abstained": 1000
+          },
+          "new-format": {
+            "n": 1000,
+            "correct": 0,
+            "incorrect": 0,
+            "abstained": 1000
+          }
+        },
+        "latency": {
+          "n": 10000,
+          "p50_ms": 0.0034,
+          "p95_ms": 0.0112,
+          "p99_ms": 0.0157,
+          "mean_ms": 0.0043
+        },
+        "note": "anchored patterns for the 3 known formats only; abstains on new/corrupted (a human would then pay for a provider call or write more patterns)"
+      },
+      "zerocall": {
+        "candidate_rules": 3,
+        "candidate_support": 90,
+        "fit_ms": 1.363,
+        "holdout": {
+          "total": 960,
+          "accepted_correct": 960,
+          "accepted_incorrect": 0,
+          "abstained": 0,
+          "meets_default_policy": true,
+          "error_upper_bound_95": 0.003115690582214503,
+          "duration_ms": 7.284
+        },
+        "approved": true,
+        "hits": 8000,
+        "misses": 2000,
+        "hit_correct": 8000,
+        "hit_incorrect": 0,
+        "miss_correct": 2000,
+        "miss_incorrect": 0,
+        "failures": 0,
+        "by_kind": {
+          "known": {
+            "n": 8000,
+            "hits": 8000,
+            "misses": 0,
+            "correct": 8000,
+            "incorrect": 0
+          },
+          "corrupted": {
+            "n": 1000,
+            "hits": 0,
+            "misses": 1000,
+            "correct": 1000,
+            "incorrect": 0
+          },
+          "new-format": {
+            "n": 1000,
+            "hits": 0,
+            "misses": 1000,
+            "correct": 1000,
+            "incorrect": 0
+          }
+        },
+        "serve_callback_calls": 2000,
+        "false_accepts": 0,
+        "audit": {
+          "n": 200,
+          "agree_with_served": 200,
+          "callback_calls": 200
+        },
+        "latency_hit": {
+          "n": 8000,
+          "p50_ms": 0.0093,
+          "p95_ms": 0.0211,
+          "p99_ms": 0.0335,
+          "mean_ms": 0.0162
+        },
+        "latency_miss_incl_simulated_callback": {
+          "n": 2000,
+          "p50_ms": 0.0197,
+          "p95_ms": 0.042,
+          "p99_ms": 0.0633,
+          "mean_ms": 0.0247
+        },
+        "accounting": {
+          "baseline_provider_calls_serve": 10000,
+          "actual_callback_calls_misses_plus_audit": 2200,
+          "valid": true,
+          "net_calls_saved_serve_phase": 7800,
+          "net_reduction_pct_serve_phase": 78.0,
+          "hypothetical_label_calls_train_plus_holdout": 1050,
+          "net_reduction_pct_incl_labels": 67.5
+        },
+        "engine_stats": {
+          "mode": "serve",
+          "generation": 1,
+          "active_candidate": "cand-b93f18e32b970be29c03fbbe55fbee2b",
+          "hits": 8000,
+          "misses": 2000,
+          "conflicts": 0,
+          "fits": 1,
+          "evaluations": 1,
+          "approvals": 1,
+          "disables": 0,
+          "rollbacks": 0,
+          "observed": 0,
+          "retained_examples": 0,
+          "shadow_compared": 0,
+          "shadow_agree": 0,
+          "shadow_disagree": 0,
+          "shadow_abstain": 0,
+          "candidates": 1
+        }
+      }
+    }
+  ]
+}

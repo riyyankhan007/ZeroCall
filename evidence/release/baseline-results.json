@@ -1,0 +1,101 @@
+{
+  "schema": "zerocall-baseline-results/1",
+  "generated_at_utc": "2026-12-26T11:21:58Z",
+  "candidate_git_head": "51087e8645ce7738a9fdf08f96b3bfc6f2574758",
+  "working_tree_dirty": true,
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "machine": "x86_64",
+    "cpu_count": 4
+  },
+  "release_decision": "NO-GO",
+  "classification": "synthetic",
+  "synthetic_families": {
+    "invoice": {
+      "callback_only_baseline": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.000221,
+        "p95_ms": 0.000241,
+        "p99_ms": 0.000261,
+        "min_ms": 0.0002,
+        "max_ms": 0.016034
+      }
+    },
+    "log": {
+      "callback_only_baseline": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.00023,
+        "p95_ms": 0.000241,
+        "p99_ms": 0.000261,
+        "min_ms": 0.000201,
+        "max_ms": 0.008853
+      }
+    },
+    "support": {
+      "callback_only_baseline": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.000221,
+        "p95_ms": 0.00024,
+        "p99_ms": 0.00026,
+        "min_ms": 0.0002,
+        "max_ms": 0.009524
+      }
+    }
+  },
+  "perf_soak_latency": {
+    "hit": {
+      "n": 20000,
+      "p50_ms": 0.005358,
+      "p95_ms": 0.008092,
+      "p99_ms": 0.015343,
+      "min_ms": 0.005157,
+      "max_ms": 0.399228
+    },
+    "miss": {
+      "n": 20000,
+      "p50_ms": 0.004347,
+      "p95_ms": 0.00648,
+      "p99_ms": 0.012468,
+      "min_ms": 0.004127,
+      "max_ms": 0.201883
+    },
+    "baseline_stub_callback_only": {
+      "n": 20000,
+      "p50_ms": 0.000191,
+      "p95_ms": 0.000361,
+      "p99_ms": 0.000491,
+      "min_ms": 0.00018,
+      "max_ms": 0.115604
+    },
+    "baseline_manual_parser": {
+      "n": 20000,
+      "p50_ms": 0.001082,
+      "p95_ms": 0.001462,
+      "p99_ms": 0.001592,
+      "min_ms": 0.000681,
+      "max_ms": 1.32743
+    },
+    "baseline_exact_cache_repeated_pool": {
+      "n": 20000,
+      "p50_ms": 0.00038,
+      "p95_ms": 0.000531,
+      "p99_ms": 0.000671,
+      "min_ms": 0.00021,
+      "max_ms": 0.932639
+    }
+  },
+  "limits": "Stub/manual-parser/exact-cache baselines only (ZC-D09); no provider baseline exists. Baseline numbers price local mechanics, not provider calls."
+}

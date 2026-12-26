@@ -1,0 +1,87 @@
+{
+  "kind": "security-audit",
+  "classification": "measured",
+  "measured_locally": true,
+  "real_provider_evidence": false,
+  "note": "Static/supply-chain checks on this tree. A fail here is an open defect (docs/defect-register.md), not a script error. not_run is never a pass.",
+  "checks": [
+    {
+      "name": "core-unsafe",
+      "status": "pass",
+      "detail": "forbid(unsafe_code)=present; 0 unsafe construct(s) in core src",
+      "findings": []
+    },
+    {
+      "name": "core-surface",
+      "status": "pass",
+      "detail": "no network/process/eval/url/filesystem-write surface in core or Python facade",
+      "findings": []
+    },
+    {
+      "name": "ffi-gold-default",
+      "status": "pass",
+      "detail": "no gold default at FFI layer",
+      "findings": []
+    },
+    {
+      "name": "ffi-scope-coercion",
+      "status": "pass",
+      "detail": "scope fields strictly typed",
+      "findings": []
+    },
+    {
+      "name": "ffi-unwrap",
+      "status": "pass",
+      "detail": "no unwrap/expect/panic in FFI adapter",
+      "findings": []
+    },
+    {
+      "name": "dependencies",
+      "status": "pass",
+      "detail": "core deps ['serde', 'serde_json', 'sha2']; python dependencies=[]; license Apache-2.0",
+      "findings": []
+    },
+    {
+      "name": "secret-patterns",
+      "status": "pass",
+      "detail": "59 tracked text files scanned, 0 credential-shape hit(s) (locations only; rotate anything real)",
+      "findings": []
+    },
+    {
+      "name": "licenses",
+      "status": "pass",
+      "detail": "PASS license check: 33 packages, all licenses allowlisted",
+      "findings": []
+    },
+    {
+      "name": "cargo-audit",
+      "status": "pass",
+      "detail": "offline advisory DB;     Scanning Cargo.lock for vulnerabilities (33 crate dependencies)",
+      "findings": []
+    },
+    {
+      "name": "gitleaks",
+      "status": "not_run",
+      "detail": "gitleaks not installed (CI pins 8.30.1); secret-patterns above is a weaker local substitute",
+      "findings": []
+    }
+  ],
+  "summary": {
+    "pass": [
+      "core-unsafe",
+      "core-surface",
+      "ffi-gold-default",
+      "ffi-scope-coercion",
+      "ffi-unwrap",
+      "dependencies",
+      "secret-patterns",
+      "licenses",
+      "cargo-audit"
+    ],
+    "fail": [],
+    "not_run": [
+      "gitleaks"
+    ]
+  },
+  "result": "NOT_RUN"
+}

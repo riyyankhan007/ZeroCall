@@ -1,0 +1,1 @@
+{"grammar_version": 1, "id": "rule-24ebd39314236caa95564e5c259a8f54", "segments": [{"op": "literal", "text": "Invoice: "}, {"field": "invoice_id", "max_bytes": 4096, "op": "capture", "type": "string"}, {"op": "literal", "text": "\nAmount paise: "}, {"field": "amount_paise", "max_bytes": 4096, "op": "capture", "type": "int"}, {"op": "literal", "text": "\n"}]}

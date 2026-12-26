@@ -45,18 +45,18 @@ fn holdout(n: usize) -> Vec<Example> {
 fn approved_engine() -> Engine {
     let e = Engine::new(Policy::default()).unwrap();
     e.register_task(scope(), schema()).unwrap();
-    let c = e.fit(&scope(), &train()).unwrap();
-    let r = e.evaluate(&scope(), &c.id, &holdout(299)).unwrap();
+    let c = e.fit(&scope(), 1, &train()).unwrap();
+    let r = e.evaluate(&scope(), 1, &c.id, &holdout(299)).unwrap();
     assert!(r.meets_default_policy, "{r:?}");
-    e.approve(&scope(), &c.id, &r.id).unwrap();
-    e.set_mode(&scope(), Mode::Serve).unwrap();
+    e.approve(&scope(), 1, &c.id, &r.id).unwrap();
+    e.set_mode(&scope(), 1, Mode::Serve).unwrap();
     e
 }
 
 #[test]
 fn unseen_hit_exact_values() {
     let e = approved_engine();
-    match e.decide(&scope(), "Invoice: INV-9042\nAmount paise: 75600\n") {
+    match e.decide(&scope(), 1, "Invoice: INV-9042\nAmount paise: 75600\n") {
         Decision::Hit { value, .. } => {
             assert_eq!(value["invoice_id"], Value::String("INV-9042".into()));
             assert_eq!(value["amount_paise"], Value::Int(75600));
@@ -79,15 +79,15 @@ fn misses_fail_closed() {
         "Invoice: INV-1\r\nAmount paise: 100\r\n", // CRLF not normalized
         "",
     ] {
-        assert!(!e.decide(&scope(), bad).is_hit(), "should miss: {bad:?}");
+        assert!(!e.decide(&scope(), 1, bad).is_hit(), "should miss: {bad:?}");
     }
     // zero is a real value, distinct from missing
     assert!(
-        e.decide(&scope(), "Invoice: INV-7\nAmount paise: 0\n")
+        e.decide(&scope(), 1, "Invoice: INV-7\nAmount paise: 0\n")
             .is_hit()
     );
     assert!(
-        e.decide(&scope(), "Invoice: INV-7\nAmount paise: -500\n")
+        e.decide(&scope(), 1, "Invoice: INV-7\nAmount paise: -500\n")
             .is_hit()
     );
 }
@@ -97,7 +97,7 @@ fn off_mode_never_hits() {
     let e = Engine::new(Policy::default()).unwrap();
     e.register_task(scope(), schema()).unwrap();
     assert_eq!(
-        e.decide(&scope(), "Invoice: INV-1\nAmount paise: 1\n"),
+        e.decide(&scope(), 1, "Invoice: INV-1\nAmount paise: 1\n"),
         Decision::miss("mode_not_serve")
     );
 }
@@ -106,51 +106,51 @@ fn off_mode_never_hits() {
 fn insufficient_support_and_duplicates() {
     let e = Engine::new(Policy::default()).unwrap();
     e.register_task(scope(), schema()).unwrap();
-    assert!(e.fit(&scope(), &train()[..2]).is_err());
+    assert!(e.fit(&scope(), 1, &train()[..2]).is_err());
     let dup = vec![ex("INV-1", 1), ex("INV-1", 1), ex("INV-1", 1)];
-    assert!(e.fit(&scope(), &dup).is_err());
+    assert!(e.fit(&scope(), 1, &dup).is_err());
     let mut bad = ex("INV-1", 1);
     bad.output.insert("amount_paise".into(), Value::Int(2));
     let contra = vec![ex("INV-1", 1), bad, ex("INV-2", 3), ex("INV-3", 4)];
-    assert!(e.fit(&scope(), &contra).is_err());
+    assert!(e.fit(&scope(), 1, &contra).is_err());
 }
 
 #[test]
 fn holdout_threshold_298_vs_299_and_teacher() {
     let e = Engine::new(Policy::default()).unwrap();
     e.register_task(scope(), schema()).unwrap();
-    let c = e.fit(&scope(), &train()).unwrap();
-    let r298 = e.evaluate(&scope(), &c.id, &holdout(298)).unwrap();
+    let c = e.fit(&scope(), 1, &train()).unwrap();
+    let r298 = e.evaluate(&scope(), 1, &c.id, &holdout(298)).unwrap();
     assert!(!r298.meets_default_policy);
-    assert!(e.approve(&scope(), &c.id, &r298.id).is_err());
+    assert!(e.approve(&scope(), 1, &c.id, &r298.id).is_err());
     // teacher labels cannot approve
     let mut teacher = holdout(299);
     for x in &mut teacher {
         x.label_source = LabelSource::Teacher;
     }
-    let rt = e.evaluate(&scope(), &c.id, &teacher).unwrap();
-    assert!(e.approve(&scope(), &c.id, &rt.id).is_err());
+    let rt = e.evaluate(&scope(), 1, &c.id, &teacher).unwrap();
+    assert!(e.approve(&scope(), 1, &c.id, &rt.id).is_err());
     // leaked holdout rejected
     let mut leaked = holdout(10);
     leaked.push(train()[0].clone());
-    assert!(e.evaluate(&scope(), &c.id, &leaked).is_err());
+    assert!(e.evaluate(&scope(), 1, &c.id, &leaked).is_err());
     // 299 gold qualifies
-    let r299 = e.evaluate(&scope(), &c.id, &holdout(299)).unwrap();
+    let r299 = e.evaluate(&scope(), 1, &c.id, &holdout(299)).unwrap();
     assert!(r299.error_upper_bound_95.unwrap() < 0.01);
-    assert!(e.approve(&scope(), &c.id, &r299.id).is_ok());
+    assert!(e.approve(&scope(), 1, &c.id, &r299.id).is_ok());
 }
 
 #[test]
 fn gold_mismatch_rejects_promotion() {
     let e = Engine::new(Policy::default()).unwrap();
     e.register_task(scope(), schema()).unwrap();
-    let c = e.fit(&scope(), &train()).unwrap();
+    let c = e.fit(&scope(), 1, &train()).unwrap();
     let mut h = holdout(299);
     h[0].output
         .insert("amount_paise".into(), Value::Int(424242));
-    let r = e.evaluate(&scope(), &c.id, &h).unwrap();
+    let r = e.evaluate(&scope(), 1, &c.id, &h).unwrap();
     assert_eq!(r.accepted_incorrect, 1);
-    assert!(e.approve(&scope(), &c.id, &r.id).is_err());
+    assert!(e.approve(&scope(), 1, &c.id, &r.id).is_err());
 }
 
 #[test]
@@ -161,17 +161,17 @@ fn scope_isolation_disable_rollback() {
         ..scope()
     };
     assert!(
-        !e.decide(&other, "Invoice: INV-9042\nAmount paise: 75600\n")
+        !e.decide(&other, 1, "Invoice: INV-9042\nAmount paise: 75600\n")
             .is_hit()
     );
-    e.disable(&scope()).unwrap();
+    e.disable(&scope(), 1).unwrap();
     assert!(
-        !e.decide(&scope(), "Invoice: INV-9042\nAmount paise: 75600\n")
+        !e.decide(&scope(), 1, "Invoice: INV-9042\nAmount paise: 75600\n")
             .is_hit()
     );
-    e.rollback(&scope()).unwrap();
+    e.rollback(&scope(), 1).unwrap();
     assert!(
-        e.decide(&scope(), "Invoice: INV-9042\nAmount paise: 75600\n")
+        e.decide(&scope(), 1, "Invoice: INV-9042\nAmount paise: 75600\n")
             .is_hit()
     );
 }
@@ -179,33 +179,35 @@ fn scope_isolation_disable_rollback() {
 #[test]
 fn export_import_inactive_and_tamper() {
     let e = approved_engine();
-    let c = e.fit(&scope(), &train()).unwrap();
-    let artifact = e.export_candidate(&scope(), &c.id).unwrap();
+    let c = e.fit(&scope(), 1, &train()).unwrap();
+    let artifact = e.export_candidate(&scope(), 1, &c.id).unwrap();
     // v2 artifact: train-input hashes only, never raw training inputs.
     assert!(artifact.contains("\"artifact_version\":2"));
     assert!(artifact.contains("\"train_input_hashes\""));
     assert!(!artifact.contains("INV-1001"));
     let e2 = Engine::new(Policy::default()).unwrap();
     e2.register_task(scope(), schema()).unwrap();
-    let imported = e2.import_artifact(&scope(), &artifact).unwrap();
-    e2.set_mode(&scope(), Mode::Serve).unwrap();
+    let imported = e2.import_artifact(&scope(), 1, &artifact).unwrap();
+    e2.set_mode(&scope(), 1, Mode::Serve).unwrap();
     assert!(
-        !e2.decide(&scope(), "Invoice: INV-9042\nAmount paise: 75600\n")
+        !e2.decide(&scope(), 1, "Invoice: INV-9042\nAmount paise: 75600\n")
             .is_hit(),
         "imported rule must start inactive"
     );
     let tampered = artifact.replace("Invoice: ", "Invoice; ");
-    assert!(e2.import_artifact(&scope(), &tampered).is_err());
-    assert!(e2.import_artifact(&scope(), "not json").is_err());
+    assert!(e2.import_artifact(&scope(), 1, &tampered).is_err());
+    assert!(e2.import_artifact(&scope(), 1, "not json").is_err());
     // imported rejects a leaked holdout, and can be approved only with
     // fresh independent gold evidence
     let mut leaked = holdout(298);
     leaked.push(train()[0].clone());
-    assert!(e2.evaluate(&scope(), &imported.id, &leaked).is_err());
-    let r = e2.evaluate(&scope(), &imported.id, &holdout(299)).unwrap();
-    e2.approve(&scope(), &imported.id, &r.id).unwrap();
+    assert!(e2.evaluate(&scope(), 1, &imported.id, &leaked).is_err());
+    let r = e2
+        .evaluate(&scope(), 1, &imported.id, &holdout(299))
+        .unwrap();
+    e2.approve(&scope(), 1, &imported.id, &r.id).unwrap();
     assert!(
-        e2.decide(&scope(), "Invoice: INV-9042\nAmount paise: 75600\n")
+        e2.decide(&scope(), 1, "Invoice: INV-9042\nAmount paise: 75600\n")
             .is_hit()
     );
 }
@@ -214,11 +216,12 @@ fn export_import_inactive_and_tamper() {
 fn observe_retention_explicit_and_bounded() {
     let e = Engine::new(Policy::default()).unwrap();
     e.register_task(scope(), schema()).unwrap();
-    e.set_mode(&scope(), Mode::Observe).unwrap();
+    e.set_mode(&scope(), 1, Mode::Observe).unwrap();
     let out = ex("INV-1", 1).output;
     assert_eq!(
         e.observe(
             &scope(),
+            1,
             "Invoice: INV-1\nAmount paise: 1\n",
             Some(out.clone()),
             false
@@ -229,6 +232,7 @@ fn observe_retention_explicit_and_bounded() {
     assert_eq!(
         e.observe(
             &scope(),
+            1,
             "Invoice: INV-1\nAmount paise: 1\n",
             Some(out),
             true
@@ -236,7 +240,7 @@ fn observe_retention_explicit_and_bounded() {
         .unwrap(),
         1
     );
-    assert_eq!(e.stats(&scope()).unwrap().retained_examples, 1);
+    assert_eq!(e.stats(&scope(), 1).unwrap().retained_examples, 1);
 }
 
 #[test]
@@ -250,17 +254,18 @@ fn concurrent_decisions_and_disable() {
             for i in 0..200 {
                 let _ = e.decide(
                     &scope(),
+                    1,
                     &format!("Invoice: INV-{}\nAmount paise: {}\n", 5000 + i, i),
                 );
             }
         }));
     }
-    e.disable(&scope()).unwrap();
+    e.disable(&scope(), 1).unwrap();
     for h in handles {
         h.join().unwrap();
     }
     assert!(
-        !e.decide(&scope(), "Invoice: INV-9042\nAmount paise: 75600\n")
+        !e.decide(&scope(), 1, "Invoice: INV-9042\nAmount paise: 75600\n")
             .is_hit()
     );
 }

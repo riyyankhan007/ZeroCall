@@ -1,0 +1,100 @@
+{
+  "schema": "zerocall-platform-matrix/1",
+  "generated_at_utc": "2026-12-26T11:21:58Z",
+  "candidate_git_head": "51087e8645ce7738a9fdf08f96b3bfc6f2574758",
+  "working_tree_dirty": true,
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "machine": "x86_64",
+    "cpu_count": 4
+  },
+  "release_decision": "NO-GO",
+  "measured_locally": [
+    {
+      "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+      "python": "3.12.3",
+      "machine": "x86_64",
+      "classification": "measured"
+    }
+  ],
+  "ci_wired_not_verified": [
+    {
+      "os": "ubuntu-latest",
+      "python": "3.10",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    },
+    {
+      "os": "ubuntu-latest",
+      "python": "3.11",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    },
+    {
+      "os": "ubuntu-latest",
+      "python": "3.12",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    },
+    {
+      "os": "ubuntu-latest",
+      "python": "3.13",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    },
+    {
+      "os": "windows-latest",
+      "python": "3.10",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    },
+    {
+      "os": "windows-latest",
+      "python": "3.11",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    },
+    {
+      "os": "windows-latest",
+      "python": "3.12",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    },
+    {
+      "os": "windows-latest",
+      "python": "3.13",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    },
+    {
+      "os": "macos-latest",
+      "python": "3.10",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    },
+    {
+      "os": "macos-latest",
+      "python": "3.11",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    },
+    {
+      "os": "macos-latest",
+      "python": "3.12",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    },
+    {
+      "os": "macos-latest",
+      "python": "3.13",
+      "status": "NOT_RUN",
+      "note": "CI matrix wired; no run evidence attached to this bundle"
+    }
+  ],
+  "wheel": {
+    "status": "NOT_RUN",
+    "note": "per-platform wheel size/hash and clean-venv install are CI evidence (RG-06/RG-08), not attached here"
+  },
+  "note": "Only the local platform above is measured in this bundle; everything else is explicitly not verified."
+}

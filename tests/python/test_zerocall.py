@@ -899,3 +899,58 @@ class LabelProvenanceDxTest(Helpers, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DelimiterDiagnosticsTest(Helpers, unittest.TestCase):
+    SCHEMA2 = {"city": "string", "pincode": "int", "weight_grams": "int",
+               "cod_paise": "int", "status": "string"}
+
+    def sms(self, city, pin, wt, cod, status):
+        return (f"to {city}-{pin} wt {wt}g cod {cod}p status {status}",
+                {"city": city, "pincode": pin, "weight_grams": wt,
+                 "cod_paise": cod, "status": status})
+
+    def test_sms_delimiter_layout_and_diagnostics(self):
+        _, task = self.make_task(schema=Schema(self.SCHEMA2), name="shipment")
+        cand = task.fit([
+            self.sms("BENGALURU", 560102, 1250, 49900, "DELIVERED"),
+            self.sms("MUMBAI", 400001, 800, 12345, "IN-TRANSIT"),
+            self.sms("PUNE", 411001, 30000, 299900, "PICKED-UP"),
+        ])
+        d = cand.diagnostics
+        self.assertTrue(d["known"])
+        self.assertEqual(d["supported_records"], 3)
+        self.assertEqual(d["unsupported_records"], 0)
+        self.assertEqual(d["training_coverage_percent"], 100.0)
+        holdout = [self.sms("CHENNAI", 600000 + i, 100 + i, 1000 + i,
+                            "DELIVERED") for i in range(299)]
+        report = task.evaluate(cand, holdout, label_source="gold")
+        self.assertTrue(report.meets_default_policy, report)
+        self.assertEqual(sum(report.per_rule_accepted_incorrect.values()), 0)
+        task.approve(cand, report)
+        task.set_mode("serve")
+        calls = []
+        wrapped = task.optimize(lambda t: calls.append(t) or {"fallback": True})
+        out = wrapped("to HYDERABAD-500001 wt 1250g cod 49900p status DELIVERED")
+        self.assertEqual(out["city"], "HYDERABAD")
+        self.assertEqual(out["pincode"], 500001)
+        self.assertEqual(calls, [])
+        exp = task.explain("to HYDERABAD-500001 wt 1250g cod 49900p status DELIVERED")
+        self.assertEqual(exp["kind"], "hit")
+        self.assertIn("rule_id", exp)
+
+    def test_stale_handle_after_clear_and_reregister(self):
+        engine, task = self.make_task()
+        self.approve(task)
+        task.set_mode("serve")
+        wrapped = task.optimize(lambda t: {"fallback": True})
+        self.assertEqual(wrapped(HIT_INPUT), HIT_VALUE)
+        task.clear()
+        self.assertEqual(wrapped(HIT_INPUT), {"fallback": True})
+        # Re-registering the same scope must not revive the stale handle.
+        task2 = engine.task(namespace="billing-demo", name="extract_invoice",
+                            schema=Schema(SCHEMA))
+        self.approve(task2)
+        task2.set_mode("serve")
+        self.assertEqual(wrapped(HIT_INPUT), {"fallback": True})
+        self.assertEqual(task.decide(HIT_INPUT)["reason"], "stale_task_handle")

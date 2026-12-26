@@ -21,6 +21,7 @@ Usage:
 Without --json-out nothing is written; results go to stdout as JSON.
 """
 import argparse
+import importlib.util
 import json
 import os
 import platform
@@ -29,6 +30,16 @@ import sys
 import time
 
 from zerocall import Engine, Policy, Schema, __version__ as zerocall_version
+
+# Strict schema-aware comparison: == would count True==1 / 1.0==1 as a
+# correct hit. Loaded by path (script / import / discovery alike).
+_sc_spec = importlib.util.spec_from_file_location(
+    "strict_compare",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                 "strict_compare.py"))
+_strict = importlib.util.module_from_spec(_sc_spec)
+_sc_spec.loader.exec_module(_strict)
+strict_equal = _strict.strict_equal
 
 # Each family: (name, schema, generator). generator(i) -> (input, expected)
 # with values unseen in training (train uses 1000s, gold 9000s, bench 50000s
@@ -72,7 +83,7 @@ def summarise(times_ns, n, correct, callback_calls, failures):
     }
 
 
-def run_phase(fn, cases, expected_of):
+def run_phase(fn, cases, expected_of, schema=None):
     """Time fn(text) over cases; count correct results and exceptions.
 
     expected_of(case) gives the value fn must return for a correct count.
@@ -90,7 +101,7 @@ def run_phase(fn, cases, expected_of):
             times.append(time.perf_counter_ns() - t0)
             continue
         times.append(time.perf_counter_ns() - t0)
-        correct += out == expected_of(case)
+        correct += strict_equal(out, expected_of(case), schema)
     return times, correct, failures
 
 
@@ -104,8 +115,8 @@ def benchmark_family(name, schema, gen, n, seed, warmup):
         calls["n"] += 1
         return dict(FALLBACK)
 
-    candidate = task.fit([gen(1000 + i) for i in range(3)])
-    report = task.evaluate(candidate, [gen(9000 + i) for i in range(299)])
+    candidate = task.fit([gen(1000 + i) for i in range(3)], label_source="gold")
+    report = task.evaluate(candidate, [gen(9000 + i) for i in range(299)], label_source="gold")
     if not report.meets_default_policy:
         raise RuntimeError(f"{name}: synthetic gold gate failed: {report}")
     task.approve(candidate, report)
@@ -119,7 +130,7 @@ def benchmark_family(name, schema, gen, n, seed, warmup):
         fn(text)
 
     calls["n"] = 0
-    times, correct, failures = run_phase(fn, hit_cases, lambda case: case[1])
+    times, correct, failures = run_phase(fn, hit_cases, lambda case: case[1], schema)
     hit = summarise(times, n, correct, calls["n"], failures)
     hit["expected_callback_calls"] = 0
 
@@ -199,6 +210,7 @@ def main(argv=None):
         "n_per_phase": args.n,
         "warmup": args.warmup,
         "percentile_method": "nearest-rank",
+        "comparison": "strict schema-aware (strict_compare.py)",
         "host": host_info(),
         "invariants_ok": bool(ok),
         "families": families,
