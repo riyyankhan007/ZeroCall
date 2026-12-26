@@ -39,6 +39,33 @@ Evidence produced at integration (2026-12-26):
 - Wheel rebuild/clean-venv/other platforms: CI-wired, not yet evidenced
   on GitHub for this candidate (macOS maturin-develop venv failure in
   run 51850017059 fixed in CI; awaiting run).
+- Re-verified 2026-12-26 (resume run, Linux x86_64, Python 3.12.3,
+  maturin 1.17.0) before pushing the complete tree in one commit:
+  fmt PASS, clippy `-D warnings` PASS, cargo test 60 passed, cargo
+  bench hit p95 0.78us / miss p95 0.55us, `maturin develop --release`
+  in a venv, Python 66 + benchmark-harness 15 tests PASS, example
+  callback calls 0, real-workload `--self-test`/`--check-dataset`
+  PASS (synthetic, RG-03 BLOCKED), synthetic benchmark invariants
+  PASS, licence gate PASS (33 packages), wheel
+  `zerocall-0.1.0-cp310-abi3-manylinux_2_34_x86_64.whl` 431,736 bytes
+  installed into a clean venv outside the tree with all 66 Python
+  tests + example PASS there. Root cause of the overnight CI
+  failures: GitHub main held an inconsistent intermediate tree (new
+  learning/evaluation/registry code without the matching
+  `dsl.rs`/`compiler.rs`, plus the old venv-less CI), so it did not
+  compile; macOS/Windows jobs were cancelled by fail-fast, not
+  independently failing. Also fixed `scripts/measure_rss.py`, which
+  still called `evaluate()` without the now-mandatory explicit
+  `label_source` (ADR-010) and would have failed CI; after the fix
+  it reports peak RSS 13.61 MiB (synthetic, 10k hits/1k misses).
+  Windows/macOS/other-CPython evidence remains CI-only until the
+  pushed commit's run completes. `cargo audit --deny warnings`
+  (cargo-audit 0.23.0, 1691 advisories) initially FAILED: pyo3
+  0.24.2 carried RUSTSEC-2026-0176 and RUSTSEC-2026-0177 (patched
+  >=0.29.0). Upgraded pyo3 to 0.29.3 (`downcast` -> `cast` in the
+  FFI adapter); audit then PASS with zero vulnerabilities/warnings
+  over 33 crate dependencies, and the full suite above was re-run
+  on the upgraded tree.
 
 ## ZC requirements
 
@@ -58,7 +85,7 @@ Evidence produced at integration (2026-12-26):
 | ZC-012 | Immutable snapshots, no unsafe in core | PARTIAL | `crates/zerocall-core/src/lib.rs` (`#![forbid(unsafe_code)]`); Python `ConcurrencyTest` (8 threads × 200 hits, 1600/1600, stats consistent) | Snapshot/lock design not re-audited; PyO3 adapter crate is outside the `forbid(unsafe_code)` core. |
 | ZC-013 | Tests pass | PARTIAL | Python: 66 ran, all passed (command above; pending integration re-verification). Rust: adversarial/integration suites exist at `084e0aa` | Rust suite NOT_RUN in this pass, so no combined pass claim; final counts pending integration on exact candidate commit. |
 | ZC-014 | Honest reproducible benchmarks incl. overhead | PARTIAL | `benchmarks/run_benchmark.py` (synthetic, labelled in output: `kind: synthetic-mechanics-only`, `real_provider_evidence: false`; hit/miss/baseline p50/p95/p99 nearest-rank, callback counts, failures, seed, host, git commit). Run at seed 0, n=10000 (pre-`084e0aa` pass; pending integration re-run): hit p95 ≈ 0.0030 ms, miss p95 ≈ 0.0025 ms, callback-only baseline p95 ≈ 0.0002 ms, 0 failures, hit callbacks 0, miss callbacks 10000/family | Synthetic stub callback only — **no real provider, workload, cost or accuracy evidence; that part is BLOCKED** on a real repetitive workload + provider budget. Committed `benchmarks/results-synthetic.json` predates the current script schema; regenerate with `--json-out` rather than quoting it. |
-| ZC-015 | Zero mandatory Python deps; wheel | PARTIAL | `pyproject.toml` (`dependencies = []`, maturin abi3-py310); prebuilt `target/wheels/zerocall-0.1.0-cp310-abi3-manylinux_2_34_x86_64.whl` = 410,961 bytes | Wheel not rebuilt or clean-venv-installed in this pass (earlier claim unverified here). Linux x86_64 only; Windows/macOS/other CPython NOT_RUN. |
+| ZC-015 | Zero mandatory Python deps; wheel | PARTIAL | `pyproject.toml` (`dependencies = []`, maturin abi3-py310); prebuilt `target/wheels/zerocall-0.1.0-cp310-abi3-manylinux_2_34_x86_64.whl` = 431,736 bytes (2026-12-26 rebuild) | Rebuilt and clean-venv-installed 2026-12-26 (Linux x86_64, Python 3.12); Windows/macOS/other CPython CI-only, NOT_RUN locally. |
 | ZC-016 | No unauthorised publishing | PASS | Local git only; README states not published | Process claim; no registry check performed. |
 | ZC-017 | Correctness over coverage/speed/size | PARTIAL | Abstention/fail-closed design + `FailClosedTest`; gold gate rejects on any false accept | Design intent evidenced by tests above; not yet evidenced beyond synthetic layouts. |
 | ZC-018 | One engine, thin adapters | PARTIAL | Repo structure: `crates/zerocall-core` + `crates/zerocall-python` + `python/zerocall/` | Only one adapter (Python) exists; "across languages" is unproven. Python facade carries mode/bookkeeping logic (see ZC-001). |
@@ -111,9 +138,9 @@ PARTIAL = evidenced on synthetic layouts / single platform only.
 | RG-03 | >=70% real net reduction | BLOCKED | Harness ready (`benchmarks/real_workload.py`); no real workload/provider budget |
 | RG-04 | Hit p95 <1ms | PARTIAL | Synthetic Python hit p95 ~0.0032 ms; reference-host/real workload pending |
 | RG-05 | Miss overhead p95 <1ms | PARTIAL | Synthetic miss p95 ~0.0026 ms |
-| RG-06 | Wheel <2MiB/platform | PARTIAL | Prior Linux wheel 410,961 B; per-platform CI assert wired, run pending |
+| RG-06 | Wheel <2MiB/platform | PARTIAL | Linux wheel 431,736 B; per-platform CI assert wired, run pending |
 | RG-07 | Resources/RSS | PARTIAL | Caps/concurrency/malformed tests pass; RSS script CI-wired, no growth study |
-| RG-08 | Clean wheel/CPython/platform | PARTIAL | Linux 3.12 local; CI 3 OS x 3.10-3.13 + clean venv wired, run pending (venv fix for run 51850017059) |
+| RG-08 | Clean wheel/CPython/platform | PARTIAL | Linux 3.12 local clean-venv PASS 2026-12-26; CI 3 OS x 3.10-3.13 + clean venv wired, run pending (venv fix for run 51850017059) |
 | RG-09 | Security/privacy | PARTIAL | Privacy tests, gitleaks+cargo-audit+license CI gates; local audit per handoff |
 | RG-10 | Docs/independent review | BLOCKED | Matrix/ADR-010 updated; independent review pending |
 | RG-11 | Namespace/founder GO | BLOCKED | Namespace unverified; no publish GO |

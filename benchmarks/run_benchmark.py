@@ -104,8 +104,8 @@ def benchmark_family(name, schema, gen, n, seed, warmup):
         calls["n"] += 1
         return dict(FALLBACK)
 
-    candidate = task.fit([gen(1000 + i) for i in range(3)])
-    report = task.evaluate(candidate, [gen(9000 + i) for i in range(299)])
+    candidate = task.fit([gen(1000 + i) for i in range(3)], label_source="gold")
+    report = task.evaluate(candidate, [gen(9000 + i) for i in range(299)], label_source="gold")
     if not report.meets_default_policy:
         raise RuntimeError(f"{name}: synthetic gold gate failed: {report}")
     task.approve(candidate, report)

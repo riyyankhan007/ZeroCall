@@ -77,8 +77,14 @@ def main(argv=None):
         return (f"Invoice: INV-{i}\nAmount paise: {70000 + i}\n",
                 {"invoice_id": f"INV-{i}", "amount_paise": 70000 + i})
 
-    candidate = task.fit([example(1000 + i) for i in range(3)])
-    report = task.evaluate(candidate, [example(9000 + i) for i in range(299)])
+    # Labels are generated deterministically above (not model output), so
+    # they are gold for this synthetic measurement; evaluate() has no
+    # silent gold default (ADR-010).
+    candidate = task.fit([example(1000 + i) for i in range(3)],
+                         label_source="gold")
+    report = task.evaluate(candidate,
+                           [example(9000 + i) for i in range(299)],
+                           label_source="gold")
     if not report.meets_default_policy:
         print("FAIL rss measurement: synthetic gold gate not met", file=sys.stderr)
         return 1

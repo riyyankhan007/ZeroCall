@@ -24,8 +24,8 @@ task = engine.task(namespace="billing-demo", name="extract_invoice", version="1"
 def extract_invoice(text: str) -> dict:
     return my_existing_llm_function(text)   # your callback, unchanged
 
-candidate = task.fit(train_examples)                    # >=3 distinct labeled examples
-report = task.evaluate(candidate, gold_holdout)         # independent, no train overlap
+candidate = task.fit(train_examples, label_source="gold")   # >=3 distinct labeled examples
+report = task.evaluate(candidate, gold_holdout, label_source="gold")  # independent, no train overlap
 task.approve(candidate, report)  # requires >=299 gold accepted, zero false accepts
 task.set_mode("serve")
 result = extract_invoice("Invoice: INV-9042\nAmount paise: 75600\n")
@@ -40,14 +40,18 @@ print(task.stats())
 - `shadow`: candidate computed and compared, callback result returned.
 - `serve`: approved rule hits return locally (zero callback calls); misses call back exactly once.
 
-Known v0.1 defects (see `docs/requirements-matrix.md`, ZC-008/ZC-010):
-in `shadow`, and in `observe` with retention on, a callback result whose
-field values are not plain `string`/`int` (e.g. `bool`, `float`, `None`,
-ints beyond i64) — or an oversized retained input — currently raises
-`ZeroCallError` after the callback has run, instead of returning its
-result. Do not blindly retry on that error: the callback already ran.
-Also, mutating a `Policy` object's `retain_observed` after creating the
-`Engine` currently takes effect; treat `Policy` as immutable once passed in.
+## Label provenance
+
+Unlabeled data never silently becomes gold (see `docs/adr/ADR-010.md`):
+`fit()` defaults to `label_source="teacher"` (model/provider labels;
+propose/shadow only, can never approve serving), and `evaluate()` requires
+an explicit `label_source` — `"gold"` asserts independently verified labels
+and is the only source whose report can approve, `"teacher"` is diagnostic
+only. `candidate.label_source` / `report.label_source` show the recorded
+provenance. Callback results are always returned unchanged in
+off/observe/shadow (bookkeeping failures never discard them), and `Engine`
+snapshots its `Policy`, so mutating the caller's object afterwards —
+including `retain_observed` — has no effect.
 
 ## Scope and limits (v0.1)
 

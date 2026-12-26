@@ -87,7 +87,7 @@ fn examples_from(list: &Bound<'_, PyList>, label_source: &str) -> PyResult<Vec<E
     let mut examples = Vec::new();
     for item in list.iter() {
         // (input, output) tuple or {"input":..., "output":..., "record_id":...}
-        if let Ok(dict) = item.downcast::<PyDict>() {
+        if let Ok(dict) = item.cast::<PyDict>() {
             let input: String = dict
                 .get_item("input")?
                 .ok_or_else(|| PyValueError::new_err("example missing input"))?
@@ -97,7 +97,7 @@ fn examples_from(list: &Bound<'_, PyList>, label_source: &str) -> PyResult<Vec<E
                 .ok_or_else(|| PyValueError::new_err("example missing output"))?;
             let output = output_from(
                 output_dict
-                    .downcast::<PyDict>()
+                    .cast::<PyDict>()
                     .map_err(|_| PyValueError::new_err("example output must be dict"))?,
             )?;
             let record_id = dict
