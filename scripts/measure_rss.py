@@ -37,10 +37,22 @@ def current_rss_bytes():
 
         counters = PROCESS_MEMORY_COUNTERS()
         counters.cb = ctypes.sizeof(counters)
-        handle = ctypes.windll.kernel32.GetCurrentProcess()
-        if not ctypes.windll.psapi.GetProcessMemoryInfo(
+        # Declare pointer-sized signatures: without argtypes/restype,
+        # ctypes defaults to C int, truncating the 64-bit HANDLE.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+            wintypes.DWORD,
+        ]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        handle = kernel32.GetCurrentProcess()
+        if not psapi.GetProcessMemoryInfo(
                 handle, ctypes.byref(counters), counters.cb):
-            raise OSError("GetProcessMemoryInfo failed")
+            raise ctypes.WinError(ctypes.get_last_error())
         return counters.WorkingSetSize, counters.PeakWorkingSetSize
     import resource
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
