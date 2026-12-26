@@ -269,6 +269,19 @@ pub enum ExplainReason {
     NoRuleMatch,
     ConflictingRules,
     RuleAttemptBudget,
+    /// Handle's incarnation token does not match the registered task
+    /// (cleared, or cleared and re-registered): fail closed, never serve
+    /// the new incarnation through a stale handle (ZC-D01).
+    StaleTaskHandle,
+    /// Input text is not valid UTF-8 (e.g. lone surrogates at the FFI
+    /// boundary): a safe miss, never an error before the callback (ZC-D10).
+    InvalidUtf8,
+    /// Shadow candidate id is unknown to this task incarnation (stale or
+    /// cross-task candidate): shadow bookkeeping is skipped and the
+    /// callback still runs exactly once (ZC-D02).
+    CandidateUnavailable,
+    /// Shadow candidate would have hit; its output is never served.
+    ShadowHit,
 }
 impl ExplainReason {
     pub fn as_str(&self) -> &'static str {
@@ -284,6 +297,10 @@ impl ExplainReason {
             ExplainReason::NoRuleMatch => "no_rule_match",
             ExplainReason::ConflictingRules => "conflicting_rules",
             ExplainReason::RuleAttemptBudget => "rule_attempt_budget",
+            ExplainReason::StaleTaskHandle => "stale_task_handle",
+            ExplainReason::InvalidUtf8 => "invalid_utf8",
+            ExplainReason::CandidateUnavailable => "candidate_unavailable",
+            ExplainReason::ShadowHit => "shadow_hit",
         }
     }
 }

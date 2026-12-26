@@ -10,6 +10,7 @@ use crate::learning::synthesize;
 use crate::metrics::Stats;
 use crate::persistence::{parse_artifact_json, require_exact_keys};
 use crate::policy::Policy;
+use crate::router::{RouteDecision, RouteInput};
 use crate::types::{
     Decision, Error, Example, ExplainReason, Explanation, LabelSource, Mode, Output, Result,
     Schema, Scope, invalid,
@@ -152,7 +153,11 @@ impl Engine {
         self.policy.limits.max_candidates_per_fit
     }
 
-    pub fn register_task(&self, scope: Scope, schema: Schema) -> Result<()> {
+    /// Register a task and return its incarnation token. Every other
+    /// method requires the token: a handle from a cleared incarnation
+    /// can never act on a re-registered scope (ZC-D01). Re-registering
+    /// the same scope+schema returns the live incarnation token.
+    pub fn register_task(&self, scope: Scope, schema: Schema) -> Result<u64> {
         scope.validate()?;
         schema.validate()?;
         if schema.fields.len() > self.policy.limits.max_fields {
@@ -163,7 +168,7 @@ impl Engine {
             if t.schema != schema {
                 return invalid("task already registered with different schema");
             }
-            return Ok(());
+            return Ok(t.incarnation);
         }
         if st.tasks.len() >= self.policy.limits.max_tasks {
             return Err(Error::Limit("too many tasks".into()));
@@ -193,37 +198,58 @@ impl Engine {
                 },
             },
         );
-        Ok(())
+        Ok(incarnation)
+    }
+
+    fn stale() -> Error {
+        Error::NotFound("stale task handle".into())
+    }
+
+    /// Validate a handle token without mutating anything.
+    fn check_incarnation(&self, scope: &Scope, incarnation: u64) -> Result<()> {
+        scope.validate()?;
+        let st = self.read_state()?;
+        match st.tasks.get(&scope.key()) {
+            Some(t) if t.incarnation == incarnation => Ok(()),
+            Some(_) => Err(Self::stale()),
+            None if incarnation != 0 => Err(Self::stale()),
+            None => Err(Error::NotFound("task not registered".into())),
+        }
     }
 
     fn with_task<R>(
         &self,
         scope: &Scope,
+        incarnation: u64,
         f: impl FnOnce(&mut TaskState) -> Result<R>,
     ) -> Result<R> {
         scope.validate()?;
         let mut st = self.write_state()?;
-        let t = st
-            .tasks
-            .get_mut(&scope.key())
-            .ok_or_else(|| Error::NotFound("task not registered".into()))?;
+        let t = match st.tasks.get_mut(&scope.key()) {
+            Some(t) if t.incarnation == incarnation => t,
+            Some(_) => return Err(Self::stale()),
+            None if incarnation != 0 => return Err(Self::stale()),
+            None => return Err(Error::NotFound("task not registered".into())),
+        };
         f(t)
     }
 
-    pub fn set_mode(&self, scope: &Scope, mode: Mode) -> Result<()> {
-        self.with_task(scope, |t| {
+    pub fn set_mode(&self, scope: &Scope, incarnation: u64, mode: Mode) -> Result<()> {
+        self.with_task(scope, incarnation, |t| {
             t.mode = mode;
             t.stats.mode = mode.as_str().to_string();
             Ok(())
         })
     }
-    pub fn mode(&self, scope: &Scope) -> Result<Mode> {
+    pub fn mode(&self, scope: &Scope, incarnation: u64) -> Result<Mode> {
         scope.validate()?;
         let st = self.read_state()?;
-        st.tasks
-            .get(&scope.key())
-            .map(|t| t.mode)
-            .ok_or_else(|| Error::NotFound("task not registered".into()))
+        match st.tasks.get(&scope.key()) {
+            Some(t) if t.incarnation == incarnation => Ok(t.mode),
+            Some(_) => Err(Self::stale()),
+            None if incarnation != 0 => Err(Self::stale()),
+            None => Err(Error::NotFound("task not registered".into())),
+        }
     }
 
     fn acquire_fit(&self, scope: &Scope) -> Result<FitPermit<'_>> {
@@ -247,22 +273,24 @@ impl Engine {
         Ok(FitPermit { engine: self, key })
     }
 
-    pub fn fit(&self, scope: &Scope, examples: &[Example]) -> Result<Candidate> {
+    pub fn fit(&self, scope: &Scope, incarnation: u64, examples: &[Example]) -> Result<Candidate> {
         scope.validate()?;
         let _permit = self.acquire_fit(scope)?;
-        let (schema, incarnation) = {
+        let schema = {
             let st = self.read_state()?;
-            st.tasks
-                .get(&scope.key())
-                .map(|t| (t.schema.clone(), t.incarnation))
-                .ok_or_else(|| Error::NotFound("task not registered".into()))?
+            match st.tasks.get(&scope.key()) {
+                Some(t) if t.incarnation == incarnation => t.schema.clone(),
+                Some(_) => return Err(Self::stale()),
+                None if incarnation != 0 => return Err(Self::stale()),
+                None => return Err(Error::NotFound("task not registered".into())),
+            }
         };
         let candidate = synthesize(scope, &schema, examples, &self.policy.limits)?;
         let cap = self.stored_candidate_cap();
-        self.with_task(scope, |t| {
-            // The task must not have been cleared/re-registered (possibly
-            // with a different schema) while synthesizing outside the lock.
-            if t.incarnation != incarnation || t.schema != candidate.schema {
+        self.with_task(scope, incarnation, |t| {
+            // with_task re-validates the incarnation: the task must not
+            // have been cleared/re-registered while synthesizing.
+            if t.schema != candidate.schema {
                 return invalid("task changed during fit");
             }
             Stats::bump(&mut t.stats.fits);
@@ -286,22 +314,24 @@ impl Engine {
     pub fn evaluate(
         &self,
         scope: &Scope,
+        incarnation: u64,
         candidate_id: &str,
         holdout: &[Example],
     ) -> Result<Report> {
         scope.validate()?;
-        let (candidate, incarnation, generation, active_generation) = {
+        let (candidate, generation, active_generation) = {
             let st = self.read_state()?;
-            let t = st
-                .tasks
-                .get(&scope.key())
-                .ok_or_else(|| Error::NotFound("task".into()))?;
+            let t = match st.tasks.get(&scope.key()) {
+                Some(t) if t.incarnation == incarnation => t,
+                Some(_) => return Err(Self::stale()),
+                None if incarnation != 0 => return Err(Self::stale()),
+                None => return Err(Error::NotFound("task".into())),
+            };
             (
                 t.candidates
                     .get(candidate_id)
                     .cloned()
                     .ok_or_else(|| Error::NotFound("candidate".into()))?,
-                t.incarnation,
                 t.generation,
                 t.active.as_ref().map(|r| r.generation),
             )
@@ -327,13 +357,9 @@ impl Engine {
             active_generation,
         );
         let cap = self.stored_candidate_cap();
-        self.with_task(scope, |t| {
-            // The task/candidate must not have been swapped while
-            // evaluating outside the lock; the report binds the evaluated
-            // digest (which includes train-input provenance).
-            if t.incarnation != incarnation {
-                return invalid("task changed during evaluation");
-            }
+        self.with_task(scope, incarnation, |t| {
+            // with_task re-validates the incarnation; the candidate must
+            // not have been swapped while evaluating outside the lock.
             match t.candidates.get(candidate_id) {
                 Some(c) if c.digest == report.candidate_digest => {}
                 _ => return invalid("candidate changed during evaluation"),
@@ -358,14 +384,20 @@ impl Engine {
     }
 
     /// Explicit promotion. Binds candidate digest + scope + report + policy epoch.
-    pub fn approve(&self, scope: &Scope, candidate_id: &str, report_id: &str) -> Result<u64> {
+    pub fn approve(
+        &self,
+        scope: &Scope,
+        incarnation: u64,
+        candidate_id: &str,
+        report_id: &str,
+    ) -> Result<u64> {
         if self.kill_switch_engaged() {
             return Err(Error::Policy("kill switch engaged".into()));
         }
         let limits = self.policy.limits.clone();
         let min_accepted = self.policy.min_holdout_accepted;
         let epoch = self.policy.epoch;
-        self.with_task(scope, |t| {
+        self.with_task(scope, incarnation, |t| {
             let candidate = t
                 .candidates
                 .get(candidate_id)
@@ -508,15 +540,149 @@ impl Engine {
         })
     }
 
-    pub fn decide(&self, scope: &Scope, input: &str) -> Decision {
-        self.decide_inner(scope, input, true).decision
+    pub fn decide(&self, scope: &Scope, incarnation: u64, input: &str) -> Decision {
+        self.decide_inner(scope, incarnation, input, true).decision
     }
 
     /// Like `decide`, plus a finite reason and, on a hit, the serving
     /// rule's id/version, candidate digest and generation. Does not count
     /// toward hit/miss stats: explaining is not serving.
-    pub fn explain(&self, scope: &Scope, input: &str) -> Explanation {
-        self.decide_inner(scope, input, false)
+    pub fn explain(&self, scope: &Scope, incarnation: u64, input: &str) -> Explanation {
+        self.decide_inner(scope, incarnation, input, false)
+    }
+
+    /// Atomic routing for one wrapper call (ZC-D03): incarnation, mode,
+    /// active snapshot and shadow candidate are read under one lock, so
+    /// the caller needs a single FFI crossing and can never act on a
+    /// mode/candidate pair from two different instants. Never errors:
+    /// stale handles, cross-task shadow candidates and over-limit input
+    /// all return a callback decision (ZC-D01/D02/D10). Serve hits and
+    /// misses count toward stats exactly like `decide`; shadow/observe/
+    /// off routing counts nothing (post-callback bookkeeping is separate
+    /// and can never discard the callback result).
+    pub fn route(
+        &self,
+        scope: &Scope,
+        incarnation: u64,
+        shadow_candidate_id: Option<&str>,
+        input: RouteInput<'_>,
+    ) -> RouteDecision {
+        if scope.validate().is_err() {
+            return RouteDecision::callback(Mode::Off, ExplainReason::InvalidScope);
+        }
+        if self.kill_switch_engaged() {
+            return RouteDecision::callback(Mode::Off, ExplainReason::KillSwitch);
+        }
+        // One lock: mode + active snapshot + shadow candidate rules.
+        let (mode, active, shadow_rules, shadow_record, candidate_unavailable) = {
+            let st = match self.read_state() {
+                Ok(st) => st,
+                Err(_) => {
+                    return RouteDecision::callback(Mode::Off, ExplainReason::LockPoisoned);
+                }
+            };
+            let t = match st.tasks.get(&scope.key()) {
+                Some(t) if t.incarnation == incarnation => t,
+                Some(_) => {
+                    return RouteDecision::callback(Mode::Off, ExplainReason::StaleTaskHandle);
+                }
+                None if incarnation != 0 => {
+                    return RouteDecision::callback(Mode::Off, ExplainReason::StaleTaskHandle);
+                }
+                None => {
+                    return RouteDecision::callback(Mode::Off, ExplainReason::UnknownTask);
+                }
+            };
+            let (rules, record, unavailable) = if t.mode == Mode::Shadow {
+                match shadow_candidate_id {
+                    None => (None, true, false),
+                    Some(id) => match t.candidates.get(id) {
+                        Some(c) if c.scope == *scope => (Some(c.rules.clone()), true, false),
+                        // Stale/cross-task candidate: skip bookkeeping,
+                        // never block the callback.
+                        _ => (None, false, true),
+                    },
+                }
+            } else {
+                (None, false, false)
+            };
+            (t.mode, t.active.clone(), rules, record, unavailable)
+        };
+        let input = match input {
+            RouteInput::Text(text) if text.len() <= self.policy.limits.max_input_bytes => text,
+            RouteInput::Text(_) => {
+                let mut d = RouteDecision::callback(mode, ExplainReason::InputOverLimit);
+                d.shadow_record = shadow_record;
+                return d;
+            }
+            RouteInput::Invalid(reason) => {
+                let mut d = RouteDecision::callback(mode, reason);
+                d.shadow_record = shadow_record;
+                return d;
+            }
+        };
+        match mode {
+            Mode::Serve => {
+                let decision = match &active {
+                    Some(rs) => match execute_rules(&rs.rules, input, &self.policy.limits) {
+                        Ok(Some((value, rule_id))) => RouteDecision {
+                            mode,
+                            reason: ExplainReason::Hit,
+                            value: Some(value),
+                            rule_id: Some(rule_id),
+                            generation: Some(rs.generation),
+                            shadow_value: None,
+                            shadow_record: false,
+                        },
+                        Ok(None) => RouteDecision::callback(mode, ExplainReason::NoRuleMatch),
+                        Err("conflicting_rules") => {
+                            RouteDecision::callback(mode, ExplainReason::ConflictingRules)
+                        }
+                        Err(_) => RouteDecision::callback(mode, ExplainReason::RuleAttemptBudget),
+                    },
+                    None => RouteDecision::callback(mode, ExplainReason::NoActiveRule),
+                };
+                // Stats land only on the incarnation routed against.
+                if let Ok(mut st) = self.state.write()
+                    && let Some(t) = st.tasks.get_mut(&scope.key())
+                    && t.incarnation == incarnation
+                {
+                    if decision.is_hit() {
+                        Stats::bump(&mut t.stats.hits);
+                    } else {
+                        Stats::bump(&mut t.stats.misses);
+                        if decision.reason == ExplainReason::ConflictingRules {
+                            Stats::bump(&mut t.stats.conflicts);
+                        }
+                    }
+                }
+                decision
+            }
+            Mode::Shadow => {
+                if candidate_unavailable {
+                    return RouteDecision::callback(mode, ExplainReason::CandidateUnavailable);
+                }
+                let (shadow_value, reason) = match &shadow_rules {
+                    Some(rules) => match execute_rules(rules, input, &self.policy.limits) {
+                        Ok(Some((value, _))) => (Some(value), ExplainReason::ShadowHit),
+                        Ok(None) => (None, ExplainReason::NoRuleMatch),
+                        Err("conflicting_rules") => (None, ExplainReason::ConflictingRules),
+                        Err(_) => (None, ExplainReason::RuleAttemptBudget),
+                    },
+                    None => (None, ExplainReason::NoRuleMatch),
+                };
+                RouteDecision {
+                    mode,
+                    reason,
+                    value: None,
+                    rule_id: None,
+                    generation: None,
+                    shadow_value,
+                    shadow_record,
+                }
+            }
+            Mode::Observe | Mode::Off => RouteDecision::callback(mode, ExplainReason::ModeNotServe),
+        }
     }
 
     fn miss_explanation(reason: ExplainReason) -> Explanation {
@@ -530,65 +696,107 @@ impl Engine {
         }
     }
 
-    fn decide_inner(&self, scope: &Scope, input: &str, count_stats: bool) -> Explanation {
+    fn decide_inner(
+        &self,
+        scope: &Scope,
+        incarnation: u64,
+        input: &str,
+        count_stats: bool,
+    ) -> Explanation {
         if scope.validate().is_err() {
+            // Not attributable to any task: counted nowhere (see Stats).
             return Self::miss_explanation(ExplainReason::InvalidScope);
         }
-        if self.kill_switch_engaged() {
-            return Self::miss_explanation(ExplainReason::KillSwitch);
+        // Snapshot first so early misses (kill switch, over-limit) are
+        // still attributed to the task exactly once instead of vanishing
+        // from the denominator. Reason precedence is unchanged:
+        // kill_switch > input_over_limit > lock_poisoned > unknown_task.
+        enum Snapshot {
+            Task(Mode, Option<Arc<RuleSet>>, u64),
+            Stale,
+            Unknown,
+            Poisoned,
         }
-        if input.len() > self.policy.limits.max_input_bytes {
-            return Self::miss_explanation(ExplainReason::InputOverLimit);
-        }
-        let (mode, active, incarnation) = {
-            let st = match self.read_state() {
-                Ok(st) => st,
-                Err(_) => return Self::miss_explanation(ExplainReason::LockPoisoned),
-            };
-            match st.tasks.get(&scope.key()) {
-                Some(t) => (t.mode, t.active.clone(), t.incarnation),
-                None => return Self::miss_explanation(ExplainReason::UnknownTask),
-            }
+        let snapshot = match self.read_state() {
+            Ok(st) => match st.tasks.get(&scope.key()) {
+                Some(t) if incarnation == 0 || t.incarnation == incarnation => {
+                    Snapshot::Task(t.mode, t.active.clone(), t.incarnation)
+                }
+                Some(_) => Snapshot::Stale,
+                None if incarnation != 0 => Snapshot::Stale,
+                None => Snapshot::Unknown,
+            },
+            Err(_) => Snapshot::Poisoned,
+        };
+        let stats_incarnation = match &snapshot {
+            Snapshot::Task(_, _, incarnation) => Some(*incarnation),
+            _ => None,
         };
         // Execute outside the lock on the immutable snapshot.
-        let explanation = match (mode, active) {
-            (Mode::Serve, Some(rs)) => match execute_rules(&rs.rules, input, &self.policy.limits) {
-                Ok(Some((value, rule_id))) => Explanation {
-                    rule_version: rs
-                        .rules
-                        .iter()
-                        .find(|r| r.id == rule_id)
-                        .map(|r| r.grammar_version),
-                    decision: Decision::Hit {
-                        value,
-                        rule_id: rule_id.clone(),
-                        generation: rs.generation,
-                    },
-                    reason: ExplainReason::Hit,
-                    rule_id: Some(rule_id),
-                    candidate_digest: Some(rs.digest.clone()),
-                    generation: Some(rs.generation),
+        let explanation = if self.kill_switch_engaged() {
+            Self::miss_explanation(ExplainReason::KillSwitch)
+        } else if input.len() > self.policy.limits.max_input_bytes {
+            Self::miss_explanation(ExplainReason::InputOverLimit)
+        } else {
+            match snapshot {
+                Snapshot::Poisoned => Self::miss_explanation(ExplainReason::LockPoisoned),
+                Snapshot::Stale => Self::miss_explanation(ExplainReason::StaleTaskHandle),
+                Snapshot::Unknown => Self::miss_explanation(ExplainReason::UnknownTask),
+                Snapshot::Task(mode, active, _) => match (mode, active) {
+                    (Mode::Serve, Some(rs)) => {
+                        match execute_rules(&rs.rules, input, &self.policy.limits) {
+                            Ok(Some((value, rule_id))) => Explanation {
+                                rule_version: rs
+                                    .rules
+                                    .iter()
+                                    .find(|r| r.id == rule_id)
+                                    .map(|r| r.grammar_version),
+                                decision: Decision::Hit {
+                                    value,
+                                    rule_id: rule_id.clone(),
+                                    generation: rs.generation,
+                                },
+                                reason: ExplainReason::Hit,
+                                rule_id: Some(rule_id),
+                                candidate_digest: Some(rs.digest.clone()),
+                                generation: Some(rs.generation),
+                            },
+                            Ok(None) => Self::miss_explanation(ExplainReason::NoRuleMatch),
+                            Err("conflicting_rules") => {
+                                Self::miss_explanation(ExplainReason::ConflictingRules)
+                            }
+                            Err(_) => Self::miss_explanation(ExplainReason::RuleAttemptBudget),
+                        }
+                    }
+                    (Mode::Serve, None) => Self::miss_explanation(ExplainReason::NoActiveRule),
+                    _ => Self::miss_explanation(ExplainReason::ModeNotServe),
                 },
-                Ok(None) => Self::miss_explanation(ExplainReason::NoRuleMatch),
-                Err("conflicting_rules") => Self::miss_explanation(ExplainReason::ConflictingRules),
-                Err(_) => Self::miss_explanation(ExplainReason::RuleAttemptBudget),
-            },
-            (Mode::Serve, None) => Self::miss_explanation(ExplainReason::NoActiveRule),
-            _ => Self::miss_explanation(ExplainReason::ModeNotServe),
+            }
         };
-        // Stats land only on the incarnation that was decided against; a
-        // clear + re-register in between starts with clean counters.
+        // Exactly-once accounting (see Stats): an attributable decide()
+        // bumps `decisions` plus exactly one primary bucket. Stats land
+        // only on the incarnation that was decided against; a clear +
+        // re-register in between starts with clean counters. explain()
+        // (count_stats == false) never counts.
         if count_stats
+            && let Some(incarnation) = stats_incarnation
             && let Ok(mut st) = self.state.write()
             && let Some(t) = st.tasks.get_mut(&scope.key())
             && t.incarnation == incarnation
         {
-            match &explanation.decision {
-                Decision::Hit { .. } => Stats::bump(&mut t.stats.hits),
-                Decision::Miss { reason } => {
+            Stats::bump(&mut t.stats.decisions);
+            match explanation.reason {
+                ExplainReason::Hit => Stats::bump(&mut t.stats.hits),
+                ExplainReason::ModeNotServe => Stats::bump(&mut t.stats.decisions_mode_not_serve),
+                reason => {
                     Stats::bump(&mut t.stats.misses);
-                    if reason == "conflicting_rules" {
-                        Stats::bump(&mut t.stats.conflicts);
+                    match reason {
+                        ExplainReason::ConflictingRules => Stats::bump(&mut t.stats.conflicts),
+                        ExplainReason::InputOverLimit => {
+                            Stats::bump(&mut t.stats.misses_input_over_limit)
+                        }
+                        ExplainReason::KillSwitch => Stats::bump(&mut t.stats.misses_kill_switch),
+                        _ => {}
                     }
                 }
             }
@@ -623,6 +831,7 @@ impl Engine {
     pub fn shadow_decide(
         &self,
         scope: &Scope,
+        incarnation: u64,
         candidate_id: &str,
         input: &str,
     ) -> Result<Decision> {
@@ -632,10 +841,12 @@ impl Engine {
         }
         let (mode, candidate) = {
             let st = self.read_state()?;
-            let t = st
-                .tasks
-                .get(&scope.key())
-                .ok_or_else(|| Error::NotFound("task".into()))?;
+            let t = match st.tasks.get(&scope.key()) {
+                Some(t) if t.incarnation == incarnation => t,
+                Some(_) => return Err(Self::stale()),
+                None if incarnation != 0 => return Err(Self::stale()),
+                None => return Err(Error::NotFound("task".into())),
+            };
             (
                 t.mode,
                 t.candidates
@@ -663,21 +874,30 @@ impl Engine {
         )
     }
 
+    /// Record one completed shadow comparison. Exactly-once: a valid
+    /// callback output lands in agree/disagree/abstain; an output that is
+    /// not an exact schema-conforming value lands in `shadow_invalid`
+    /// (counted, then `Ok` -- the accounting succeeded; the callback
+    /// result itself is the caller's to return unchanged). Only
+    /// mode/task errors are `Err`, and those count nothing.
     pub fn record_shadow(
         &self,
         scope: &Scope,
+        incarnation: u64,
         local: Option<&Output>,
         actual: &Output,
     ) -> Result<()> {
-        self.with_task(scope, |t| {
+        self.with_task(scope, incarnation, |t| {
             if t.mode != Mode::Shadow {
                 return Err(Error::Policy("task not in shadow mode".into()));
             }
-            t.schema.validate_output(actual)?;
-            if let Some(v) = local {
-                t.schema.validate_output(v)?;
-            }
+            let valid = t.schema.validate_output(actual).is_ok()
+                && local.is_none_or(|v| t.schema.validate_output(v).is_ok());
             Stats::bump(&mut t.stats.shadow_compared);
+            if !valid {
+                Stats::bump(&mut t.stats.shadow_invalid);
+                return Ok(());
+            }
             match local {
                 None => Stats::bump(&mut t.stats.shadow_abstain),
                 Some(v) if v == actual => Stats::bump(&mut t.stats.shadow_agree),
@@ -687,10 +907,30 @@ impl Engine {
         })
     }
 
+    /// Record a shadow callback result that could not even be converted
+    /// to an `Output` at the adapter boundary (non-dict, bool/float/
+    /// subclass/huge-int field values, non-string keys). Same
+    /// exactly-once `shadow_compared` + `shadow_invalid` accounting as
+    /// a schema-invalid output in `record_shadow`; mode/task errors
+    /// count nothing. Callers must invoke exactly one of
+    /// `record_shadow` / `record_shadow_invalid` per completed shadow
+    /// callback, never both.
+    pub fn record_shadow_invalid(&self, scope: &Scope, incarnation: u64) -> Result<()> {
+        self.with_task(scope, incarnation, |t| {
+            if t.mode != Mode::Shadow {
+                return Err(Error::Policy("task not in shadow mode".into()));
+            }
+            Stats::bump(&mut t.stats.shadow_compared);
+            Stats::bump(&mut t.stats.shadow_invalid);
+            Ok(())
+        })
+    }
+
     /// Observe mode only. Retention is explicit and bounded; default retains nothing.
     pub fn observe(
         &self,
         scope: &Scope,
+        incarnation: u64,
         input: &str,
         output: Option<Output>,
         retain: bool,
@@ -701,10 +941,12 @@ impl Engine {
         // Split borrows: global retained-byte budget lives on State,
         // per-task count/bytes on the task.
         let global_retained = st.retained_bytes_total;
-        let t = st
-            .tasks
-            .get_mut(&scope.key())
-            .ok_or_else(|| Error::NotFound("task not registered".into()))?;
+        let t = match st.tasks.get_mut(&scope.key()) {
+            Some(t) if t.incarnation == incarnation => t,
+            Some(_) => return Err(Self::stale()),
+            None if incarnation != 0 => return Err(Self::stale()),
+            None => return Err(Error::NotFound("task not registered".into())),
+        };
         if t.mode != Mode::Observe {
             return Err(Error::Policy("task not in observe mode".into()));
         }
@@ -747,8 +989,8 @@ impl Engine {
         Ok(retained_len)
     }
 
-    pub fn disable(&self, scope: &Scope) -> Result<()> {
-        self.with_task(scope, |t| {
+    pub fn disable(&self, scope: &Scope, incarnation: u64) -> Result<()> {
+        self.with_task(scope, incarnation, |t| {
             t.active = None;
             t.stats.active_candidate = None;
             Stats::bump(&mut t.stats.disables);
@@ -757,11 +999,11 @@ impl Engine {
     }
 
     /// Roll back to a previously approved generation (or re-enable after disable).
-    pub fn rollback(&self, scope: &Scope) -> Result<u64> {
+    pub fn rollback(&self, scope: &Scope, incarnation: u64) -> Result<u64> {
         if self.kill_switch_engaged() {
             return Err(Error::Policy("kill switch engaged".into()));
         }
-        self.with_task(scope, |t| {
+        self.with_task(scope, incarnation, |t| {
             let target = match &t.active {
                 None => t.history.last().cloned(),
                 Some(cur) => t
@@ -781,24 +1023,34 @@ impl Engine {
         })
     }
 
-    pub fn clear(&self, scope: &Scope) -> Result<()> {
+    /// Clear only this incarnation: a stale handle must never clear a
+    /// re-registered task.
+    pub fn clear(&self, scope: &Scope, incarnation: u64) -> Result<()> {
         scope.validate()?;
         let mut st = self.write_state()?;
-        let task = st
-            .tasks
-            .remove(&scope.key())
-            .ok_or_else(|| Error::NotFound("task".into()))?;
+        match st.tasks.get(&scope.key()) {
+            Some(t) if t.incarnation == incarnation => {}
+            Some(_) => return Err(Self::stale()),
+            None if incarnation != 0 => return Err(Self::stale()),
+            None => return Err(Error::NotFound("task".into())),
+        }
+        let task = match st.tasks.remove(&scope.key()) {
+            Some(t) => t,
+            None => return Err(Error::NotFound("task".into())),
+        };
         st.retained_bytes_total = st.retained_bytes_total.saturating_sub(task.retained_bytes);
         Ok(())
     }
 
-    pub fn stats(&self, scope: &Scope) -> Result<Stats> {
+    pub fn stats(&self, scope: &Scope, incarnation: u64) -> Result<Stats> {
         scope.validate()?;
         let st = self.read_state()?;
-        let t = st
-            .tasks
-            .get(&scope.key())
-            .ok_or_else(|| Error::NotFound("task".into()))?;
+        let t = match st.tasks.get(&scope.key()) {
+            Some(t) if t.incarnation == incarnation => t,
+            Some(_) => return Err(Self::stale()),
+            None if incarnation != 0 => return Err(Self::stale()),
+            None => return Err(Error::NotFound("task".into())),
+        };
         let mut s = t.stats.clone();
         // Derive from the actual snapshot so stats can never claim an
         // active candidate/generation that is not serving.
@@ -817,13 +1069,20 @@ impl Engine {
     /// importing engine can reject a leaked holdout exactly as the
     /// fitting engine would. Fails rather than emitting an artifact over
     /// the byte limit or with truncated provenance.
-    pub fn export_candidate(&self, scope: &Scope, candidate_id: &str) -> Result<String> {
+    pub fn export_candidate(
+        &self,
+        scope: &Scope,
+        incarnation: u64,
+        candidate_id: &str,
+    ) -> Result<String> {
         scope.validate()?;
         let st = self.read_state()?;
-        let t = st
-            .tasks
-            .get(&scope.key())
-            .ok_or_else(|| Error::NotFound("task".into()))?;
+        let t = match st.tasks.get(&scope.key()) {
+            Some(t) if t.incarnation == incarnation => t,
+            Some(_) => return Err(Self::stale()),
+            None if incarnation != 0 => return Err(Self::stale()),
+            None => return Err(Error::NotFound("task".into())),
+        };
         let c = t
             .candidates
             .get(candidate_id)
@@ -851,8 +1110,14 @@ impl Engine {
     /// required. Strict v2 shape only — v1 artifacts carry no train-input
     /// provenance, so leakage would be unknown; they are rejected outright
     /// (fail closed) instead of imported into a never-approvable state.
-    pub fn import_artifact(&self, scope: &Scope, artifact: &str) -> Result<Candidate> {
-        scope.validate()?;
+    pub fn import_artifact(
+        &self,
+        scope: &Scope,
+        incarnation: u64,
+        artifact: &str,
+    ) -> Result<Candidate> {
+        // Fail fast on a stale handle before parsing untrusted input.
+        self.check_incarnation(scope, incarnation)?;
         if artifact.len() > self.policy.limits.max_artifact_bytes {
             return Err(Error::Limit("artifact over limit".into()));
         }
@@ -964,7 +1229,7 @@ impl Engine {
         candidate.validate_identity()?;
         let limits = self.policy.limits.clone();
         let cap = self.stored_candidate_cap();
-        self.with_task(scope, |t| {
+        self.with_task(scope, incarnation, |t| {
             if t.schema != candidate.schema {
                 return invalid("artifact schema does not match task schema");
             }

@@ -50,14 +50,14 @@ fn train() -> Vec<Example> {
 fn sms_delimiter_joined_layout_learns_and_serves_unseen() {
     let e = Engine::new(Policy::default()).unwrap();
     e.register_task(scope(), schema()).unwrap();
-    let c = e.fit(&scope(), &train()).unwrap();
+    let c = e.fit(&scope(), 1, &train()).unwrap();
     assert_eq!(c.diagnostics.supported_records, 4);
     assert_eq!(c.diagnostics.unsupported_records, 0);
     assert_eq!(c.diagnostics.training_coverage_percent, 100.0);
     let holdout: Vec<_> = (0..299)
         .map(|i| sms("CHENNAI", 600000 + i, 100 + i, 1000 + i, "DELIVERED"))
         .collect();
-    let r = e.evaluate(&scope(), &c.id, &holdout).unwrap();
+    let r = e.evaluate(&scope(), 1, &c.id, &holdout).unwrap();
     assert!(r.meets_default_policy, "{r:?}");
     assert_eq!(r.per_rule_accepted_incorrect.values().sum::<usize>(), 0);
     assert!(
@@ -65,10 +65,11 @@ fn sms_delimiter_joined_layout_learns_and_serves_unseen() {
             .values()
             .all(|b| b.is_some())
     );
-    e.approve(&scope(), &c.id, &r.id).unwrap();
-    e.set_mode(&scope(), Mode::Serve).unwrap();
+    e.approve(&scope(), 1, &c.id, &r.id).unwrap();
+    e.set_mode(&scope(), 1, Mode::Serve).unwrap();
     match e.decide(
         &scope(),
+        1,
         "to HYDERABAD-500001 wt 1250g cod 49900p status DELIVERED",
     ) {
         Decision::Hit { value, .. } => {
@@ -87,7 +88,7 @@ fn sms_delimiter_joined_layout_learns_and_serves_unseen() {
         "to HYDERABAD--500001 wt 1g cod 1p status DELIVERED",
         "to HYDERABAD-0500001 wt 1g cod 1p status DELIVERED",
     ] {
-        assert!(!e.decide(&scope(), bad).is_hit(), "should miss: {bad}");
+        assert!(!e.decide(&scope(), 1, bad).is_hit(), "should miss: {bad}");
     }
 }
 
@@ -104,7 +105,7 @@ fn diagnostics_surface_unsupported_layout_with_reason_codes() {
             .insert("city".to_string(), Value::String("NEW DELHI".into()));
         examples.push(ex);
     }
-    let c = e.fit(&scope(), &examples).unwrap();
+    let c = e.fit(&scope(), 1, &examples).unwrap();
     let d = &c.diagnostics;
     assert!(d.known);
     assert_eq!(d.total_records, 7);
