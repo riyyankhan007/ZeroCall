@@ -36,6 +36,11 @@ pub struct Report {
     /// Accepted-correct count per rule id. The 299 floor applies per
     /// rule/format, never in aggregate across rules.
     pub per_rule_accepted_correct: BTreeMap<String, usize>,
+    pub per_rule_accepted_incorrect: BTreeMap<String, usize>,
+    /// Per-rule one-sided 95% zero-error upper bound (None if rule had an
+    /// incorrect acceptance or no accepted cases). Aggregate bounds must
+    /// never conceal a weak rule.
+    pub per_rule_error_upper_bound_95: BTreeMap<String, Option<f64>>,
     /// One-sided 95% upper bound on accepted-case error rate; only exact for zero errors.
     pub error_upper_bound_95: Option<f64>,
     pub meets_default_policy: bool,
@@ -114,6 +119,7 @@ pub fn evaluate(
         .iter()
         .map(|r| (r.id.clone(), 0usize))
         .collect();
+    let mut per_rule_accepted_incorrect = per_rule_accepted_correct.clone();
     for ex in holdout {
         match execute_rules(&candidate.rules, &ex.input, limits) {
             Ok(Some((out, rule_id))) => {
@@ -123,6 +129,8 @@ pub fn evaluate(
                     *n = n.saturating_add(1);
                 } else {
                     incorrect = incorrect.saturating_add(1);
+                    let n = per_rule_accepted_incorrect.entry(rule_id).or_insert(0);
+                    *n = n.saturating_add(1);
                 }
             }
             Ok(None) | Err(_) => abstained = abstained.saturating_add(1),
@@ -191,7 +199,22 @@ pub fn evaluate(
         evaluator_version: EVALUATOR_VERSION.to_string(),
         evaluated_generation: 0,
         evaluated_active_generation: None,
+        per_rule_error_upper_bound_95: per_rule_accepted_correct
+            .iter()
+            .map(|(id, n)| {
+                let bad = per_rule_accepted_incorrect.get(id).copied().unwrap_or(0);
+                (
+                    id.clone(),
+                    if bad == 0 {
+                        zero_error_upper_bound_95(*n)
+                    } else {
+                        None
+                    },
+                )
+            })
+            .collect(),
         per_rule_accepted_correct,
+        per_rule_accepted_incorrect,
         error_upper_bound_95: if incorrect == 0 {
             zero_error_upper_bound_95(accepted)
         } else {

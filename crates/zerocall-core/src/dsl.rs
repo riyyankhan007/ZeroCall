@@ -1,6 +1,7 @@
 use crate::types::{FieldType, Result, Schema, Scope, invalid};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub const GRAMMAR_VERSION: u32 = 1;
 
@@ -52,6 +53,25 @@ pub enum CandidateState {
     Disabled,
 }
 
+/// Privacy-safe structured learning diagnostics: counts and stable reason
+/// codes only, never training content. Derived at fit time; not part of
+/// candidate identity/digest and not exported in artifacts (imported
+/// candidates report `known: false` instead of invented numbers).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LearningDiagnostics {
+    pub known: bool,
+    pub total_records: usize,
+    pub distinct_records: usize,
+    pub supported_records: usize,
+    pub unsupported_records: usize,
+    pub training_coverage_percent: f64,
+    pub candidate_rules: usize,
+    pub rejected_rules: usize,
+    /// Stable machine-readable reason code -> distinct record count.
+    pub unsupported_reasons: BTreeMap<String, usize>,
+    pub per_rule_support: BTreeMap<String, usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Candidate {
@@ -71,6 +91,8 @@ pub struct Candidate {
     /// cross-scope/cross-protocol correlation but cannot add entropy.
     pub train_input_hashes: Vec<String>,
     pub support: usize,
+    #[serde(default, skip_serializing)]
+    pub diagnostics: LearningDiagnostics,
 }
 
 impl Candidate {
