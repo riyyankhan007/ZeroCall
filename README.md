@@ -1,5 +1,11 @@
 # ZeroCall
 
+> **DISCONTINUED — 26 December 2026.** ZeroCall was an experimental research prototype, not a released product. Development, benchmarking for release, and publication are stopped. Stable-format and drift experiments did not demonstrate a material advantage over simpler handwritten extraction patterns, and the real-workload release gate remains blocked. The repository is retained as a historical record, not recommended for production use.
+>
+> **Final results and lessons:** [Project closeout](docs/PROJECT-CLOSEOUT.md). Active development has moved to [SpringBurst](https://github.com/riyyankhan007/springburst).
+
+## Historical product description
+
 Embedded adaptive inference-elimination engine: Rust core, thin Python SDK.
 ZeroCall learns deterministic extraction rules from labeled examples, validates
 them on an independent gold holdout, and — only after explicit approval —
@@ -8,8 +14,7 @@ Unsupported or ambiguous inputs fail closed to your original function, called
 exactly once. No server, no telemetry, no network calls in the Rust core,
 zero mandatory Python dependencies.
 
-Status: v0.1 preview. Not published. See `docs/requirements-matrix.md` for
-honest gate status (release is NO-GO until all RG gates pass).
+Historical status: unreleased v0.1 prototype. Final decision: **NO-GO**. See [project closeout](docs/PROJECT-CLOSEOUT.md) and the historical `docs/requirements-matrix.md`.
 
 ## Example
 
@@ -110,7 +115,7 @@ only at the boundary — subclasses of `str`/`int`/`dict`/`list`/`tuple`
 (including `bool`-as-int and `IntEnum`) are rejected by low-level methods,
 never coerced.
 
-## Build from source
+## Historical build instructions (for research reproduction only)
 
 ```bash
 cargo test --workspace
@@ -126,13 +131,13 @@ The benchmark (`benchmarks/run_benchmark.py`) is synthetic mechanics only —
 a local stub callback on generated inputs — and is not evidence of real
 provider savings, latency, or accuracy.
 
-## Developer experience: local checks, evidence, troubleshooting
+## Historical local checks, evidence and troubleshooting
 
 Everything below is local and offline; nothing publishes or phones home.
 Release is **NO-GO** until every RG gate in `docs/requirements-matrix.md`
 passes on the exact candidate commit (RG-03 real-workload reduction,
-RG-10 independent review and RG-11 namespace/founder approval are
-BLOCKED today). Known defects are tracked in `docs/defect-register.md`
+RG-10 independent review and RG-11 namespace/founder approval remained
+BLOCKED at discontinuation). No further release work is authorized. Known defects are tracked in `docs/defect-register.md`
 — check it before trusting a behaviour not covered by tests.
 
 ```bash
