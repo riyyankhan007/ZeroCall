@@ -9,13 +9,13 @@ remain NOT_RUN -- see docs/defect-register.md ZC-D07).
 Invariants checked per case; a violation is a finding, exit 1:
   * process survives; outcome is a miss, a typed ZeroCallError/ValueError,
     or a hit whose value is exactly correct (value AND types);
-  * wrapper miss cases invoke the callback exactly once (E05) -- inputs
-    that raise before the callback (e.g. lone surrogates today) are
-    findings, defect ZC-D10;
+  * wrapper miss cases invoke the callback exactly once (E05) --
+    including lone-surrogate text (ZC-D10, fixed: safe miss);
   * malformed artifacts/examples never produce a candidate/report that
     can approve, and never a hit;
-  * direct-_native probes: gold label default (ZC-D04) and scope-field
-    coercion (ZC-D07) are reported as findings until fixed.
+  * direct-_native probes: label_source has no default (ZC-D04) and
+    scope fields are never coerced (ZC-D07); both are findings if the
+    boundary ever regresses.
 
 Usage:
     PYTHONPATH=python python3 scripts/ffi_fuzz.py [--seed 0]
@@ -240,18 +240,33 @@ def main(argv=None):
     scope = {"namespace": "ffi-direct", "name": "invoice", "version": "1",
              "schema_version": "1", "policy_revision": "1"}
     native = _native.NativeEngine(65536)
-    native.register_task(scope, {"invoice_id": "string",
-                                 "amount_paise": "int"})
-    info = native.fit(scope, [example(1000 + i) for i in range(3)])
-    rep = native.evaluate(scope, info["id"],
-                          [example(9000 + i) for i in range(299)])
-    if rep["meets_default_policy"] and '"gold"' in rep["json"]:
+    inc = native.register_task(scope, {"invoice_id": "string",
+                                       "amount_paise": "int"})
+    try:
+        native.fit(scope, inc, [example(1000 + i) for i in range(3)])
         finding("native-direct", "gold-default", "ZC-D04",
-                "fit/evaluate without label_source defaulted to gold "
-                "and meets_default_policy=True; approve() would "
-                "succeed without any gold assertion (ADR-010 bypass)")
+                "fit without label_source did not raise; a default "
+                "provenance at the FFI layer bypasses ADR-010")
+    except TypeError:
+        record("native-direct", "gold-default", "label-source-required")
+    info = native.fit(scope, inc, [example(1000 + i) for i in range(3)],
+                      "teacher")
+    try:
+        native.evaluate(scope, inc, info["id"],
+                        [example(9000 + i) for i in range(299)])
+        finding("native-direct", "gold-default-evaluate", "ZC-D04",
+                "evaluate without label_source did not raise")
+    except TypeError:
+        record("native-direct", "gold-default-evaluate",
+               "label-source-required")
+    rep = native.evaluate(scope, inc, info["id"],
+                          [example(9000 + i) for i in range(299)], "teacher")
+    if rep["meets_default_policy"] or '"gold"' in rep["json"]:
+        finding("native-direct", "teacher-approvable", "ZC-D04",
+                "teacher evaluation meets_default_policy or records "
+                "gold provenance without any gold assertion")
     else:
-        record("native-direct", "gold-default", "no-gold-default")
+        record("native-direct", "teacher-approvable", "teacher-cannot-approve")
     try:
         native2 = _native.NativeEngine(65536)
         native2.register_task(

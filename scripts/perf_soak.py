@@ -16,8 +16,13 @@ What runs (defaults):
   * throughput/soak phases: --ops hit ops (default 1,000,000) and
     --miss-ops miss ops (default 100,000) at each concurrency level in
     --concurrency (default 1,8,32), Python threads sharing one task.
-    NOTE: the PyO3 adapter does not detach from the GIL, so thread
-    scaling measures GIL-bound SDK throughput, not native parallelism.
+    NOTE: the PyO3 adapter detaches from the GIL around heavy pure-Rust
+    core calls (fit/evaluate/import/export/approve, and decide only
+    for inputs >= 4096 bytes; small-input decide stays attached --
+    measured faster, see crates/zerocall-python/src/lib.rs). Python
+    wrapper/conversion work remains GIL-bound, so thread scaling here
+    measures SDK throughput, not pure native parallelism. See
+    scripts/concurrency_bench.py.
   * optional --soak-seconds S: extra hit loop at 8 threads until the
     deadline, for RSS-growth observation.
   * RSS: VmRSS sampled before/after each phase and by a 50 ms sampler
@@ -356,7 +361,7 @@ def main(argv=None):
         "measured_locally": True,
         "real_provider_evidence": False,
         "note": "Stub callback, generated invoice layout, Python threads "
-                "(GIL-bound; PyO3 adapter does not detach). Mechanics "
+                "(small-input decide GIL-attached by measurement; wrapper GIL-bound). Mechanics "
                 "only -- not provider latency/cost/accuracy (RG-03).",
         "host": {
             "platform": platform.platform(),
