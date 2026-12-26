@@ -49,6 +49,16 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# Strict schema-aware comparison (bool != int, float != int, missing !=
+# null, extra/nested exact). Loaded by path so this file works as a
+# script, as an imported module, and under unittest discovery alike.
+_sc_spec = importlib.util.spec_from_file_location(
+    "strict_compare", Path(__file__).resolve().parent / "strict_compare.py")
+_strict = importlib.util.module_from_spec(_sc_spec)
+_sc_spec.loader.exec_module(_strict)
+compare_strict = _strict.compare_strict
+strict_equal = _strict.strict_equal
+
 # --- bounds (ZC-011: bounded everything) -----------------------------------
 DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_RECORDS = 100_000
@@ -493,6 +503,17 @@ def run_measurement(records, schema, callback, config, task_factory):
     failures = Counter()       # (phase, category, exception_type) -> count
     failure_hashes = []        # truncated input hashes, capped
     violations = []
+    mismatch_categories = Counter()  # strict-compare reasons, no raw values
+
+    def is_correct(result, expected):
+        """Schema-aware strict match; == would count True==1 / 1.0==1."""
+        reasons = compare_strict(result, expected, schema)
+        for reason in reasons:
+            # "$.field: category ..." -> "field:category" (path+category
+            # only; reasons never contain values by construction).
+            path, _, rest = reason.partition(": ")
+            mismatch_categories[f"{path}:{rest.split(' ')[0]}"] += 1
+        return not reasons
 
     def record_failure(phase, category, record, exc=None):
         failures[(phase, category, type(exc).__name__ if exc else None)] += 1
@@ -544,7 +565,7 @@ def run_measurement(records, schema, callback, config, task_factory):
                 shadow["failures"] += 1
                 record_failure("shadow", "exception", record, exc)
             else:
-                if result == record.expected:
+                if is_correct(result, record.expected):
                     shadow["correct"] += 1
                 else:
                     shadow["incorrect"] += 1
@@ -615,7 +636,7 @@ def run_measurement(records, schema, callback, config, task_factory):
             elif delta == 0:
                 serve["hits"] += 1
                 hit_times.append(elapsed)
-                if result == record.expected:
+                if is_correct(result, record.expected):
                     serve["hit_correct"] += 1
                 else:
                     serve["hit_incorrect"] += 1  # false accept: critical
@@ -623,7 +644,7 @@ def run_measurement(records, schema, callback, config, task_factory):
             else:
                 serve["misses"] += 1
                 miss_times.append(elapsed)
-                if result == record.expected:
+                if is_correct(result, record.expected):
                     serve["miss_correct"] += 1
                 else:
                     serve["miss_incorrect"] += 1
@@ -648,9 +669,9 @@ def run_measurement(records, schema, callback, config, task_factory):
                 audit["failures"] += 1
                 record_failure("audit", "exception", record, exc)
             else:
-                if result == served:
+                if strict_equal(result, served, schema):
                     audit["agree_with_served"] += 1
-                if result == record.expected:
+                if is_correct(result, record.expected):
                     audit["callback_correct"] += 1
                 else:
                     audit["callback_incorrect"] += 1
@@ -757,6 +778,10 @@ def run_measurement(records, schema, callback, config, task_factory):
             "live_serve_incorrect": serve["hit_incorrect"] + serve["miss_incorrect"],
             "false_accepts": serve["hit_incorrect"],
             "failures": total_failures,
+            "comparison": "strict schema-aware (bool!=int, float!=int, "
+                          "missing!=null, extra/nested exact; see "
+                          "strict_compare.py)",
+            "mismatch_categories": dict(sorted(mismatch_categories.items())),
         },
         "accounting": accounting,
         "failures_by_category": [
