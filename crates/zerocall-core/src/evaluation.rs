@@ -1,6 +1,7 @@
 use crate::dsl::{Candidate, DigestBuilder, train_input_hash};
 use crate::policy::{
-    Limits, MAX_HOLDOUT_EXAMPLES, MAX_INPUT_BYTES_CEILING, zero_error_upper_bound_95,
+    Limits, MAX_HOLDOUT_BYTES, MAX_HOLDOUT_EXAMPLES, MAX_INPUT_BYTES_CEILING,
+    zero_error_upper_bound_95,
 };
 use crate::types::{Error, Example, LabelSource, Result, Scope, Value, invalid};
 use crate::vm::execute_rules;
@@ -62,7 +63,6 @@ pub fn evaluate(
     }
     // Holdout is caller-supplied and otherwise unbounded: cap count and
     // total bytes so evaluation cannot be used as a memory/time sink.
-    const MAX_HOLDOUT_BYTES: usize = 64 * 1024 * 1024;
     if holdout.len() > MAX_HOLDOUT_EXAMPLES {
         return Err(Error::Limit("holdout too large".into()));
     }

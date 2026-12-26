@@ -13,3 +13,8 @@ bench.out
 example.out
 self-test.json
 synthetic.json
+
+# cargo-fuzz build/crash output (seed corpus under fuzz/corpus/ is committed)
+fuzz/target/
+fuzz/artifacts/
+fuzz/coverage/

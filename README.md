@@ -40,6 +40,42 @@ print(task.stats())
 - `shadow`: candidate computed and compared, callback result returned.
 - `serve`: approved rule hits return locally (zero callback calls); misses call back exactly once.
 
+In every mode the callback result/exception is returned unchanged and the
+callback runs exactly once, except a serve hit (zero times). Shadow or
+observe bookkeeping failures never discard the result or force a retry.
+The wrapped function takes a single text argument (positional or
+`text=...`); extra arguments raise `TypeError` before any callback call.
+
+## Stats, explain, kill switch
+
+`task.stats()` counters have exactly-once denominators (no raw text or
+outputs): `decisions == hits + misses + decisions_mode_not_serve`.
+Over-limit and kill-switch misses are inside `misses`, with named
+sub-buckets `misses_input_over_limit` / `misses_kill_switch` (already
+included, like `conflicts` — do not add them again). `decide()` in
+off/observe/shadow mode lands in `decisions_mode_not_serve`, not
+`misses`. Shadow: `shadow_compared == shadow_agree + shadow_disagree +
+shadow_abstain + shadow_invalid`; a callback result that is not an exact
+schema-conforming dict (wrong/missing/extra fields, bool/float/subclass
+values, non-dict) counts as `shadow_invalid`, never silently dropped.
+
+`task.explain(text)` is the non-counting "why?" look: finite
+`reason_code`, rule id/version, candidate digest and generation, in any
+mode, without invoking the callback or polluting stats. `task.decide(text)`
+is the counting low-level decision.
+
+Emergency stop: `engine.engage_kill_switch()` stops all serving in every
+scope, clears active snapshots, and blocks approve/rollback while
+engaged; wrapped callbacks still run exactly once.
+`engine.release_kill_switch()` does **not** resume serving — call
+`task.rollback()` (or re-approve) per task. `engine.kill_switch_engaged`
+reports the state.
+
+`Candidate`/`Report` are read-only handles minted by
+`fit()`/`import_artifact()`/`evaluate()` for one task (same engine +
+scope). Forged, lookalike, subclass, cross-task and cross-engine handles
+are rejected with `ZeroCallError`; pass the exact object you were given.
+
 ## Label provenance
 
 Unlabeled data never silently becomes gold (see `docs/adr/ADR-010.md`):
@@ -64,7 +100,15 @@ propose/shadow but never approve serving. Imported artifacts start inactive
 and are bound to the exporting task's scope; exported artifacts contain the
 learned rule literals, which may be sensitive — handle them accordingly.
 `task.clear()` removes the task: the old handle then always misses (callback
-called exactly once) and the scope can be re-registered fresh.
+called exactly once) and the scope can be re-registered fresh. Handles carry
+a Rust incarnation token validated on every call, so a stale handle can
+never act on or serve from a re-registered scope. Only a single exact-`str`
+positional argument is routable: calls with kwargs/extra arguments,
+str-subclass text, lone surrogates or over-limit text pass through to the
+callback exactly once with their original arguments. Exact builtin types
+only at the boundary — subclasses of `str`/`int`/`dict`/`list`/`tuple`
+(including `bool`-as-int and `IntEnum`) are rejected by low-level methods,
+never coerced.
 
 ## Build from source
 
@@ -134,11 +178,16 @@ Troubleshooting:
   Pass `"gold"` only for independently verified labels; `"teacher"`
   can propose/shadow but can never approve serving. Never call the
   private `zerocall._native` module directly to bypass this.
-- "Why did it miss?" — `task.decide(text)` returns
-  `{"kind": "miss", "reason": ...}` with a finite reason code
-  (`no_rule_match`, `input_over_limit`, `mode_not_serve`, …) without
-  invoking your callback. Note `decide()` counts toward hit/miss
-  stats; see defect ZC-D11 for denominator caveats.
+- "Why did it miss?" — `task.explain(text)` returns a finite
+  `reason_code` (`no_rule_match`, `input_over_limit`, `mode_not_serve`,
+  `kill_switch`, …) plus rule id/version/digest/generation, without
+  invoking your callback or counting toward stats. `task.decide(text)`
+  is the counting version (see Stats above for the denominators).
+- `invalid candidate/report` — handles are bound to the task that minted
+  them; use the exact `Candidate`/`Report` from that task's
+  `fit()`/`evaluate()`, not a copy, lookalike or another task's handle.
+- Serving stopped everywhere — check `engine.kill_switch_engaged`;
+  after releasing it, `task.rollback()` per task to resume.
 - After `task.clear()` (or exiting the `with` block) do not reuse the
   handle, even if you re-register the same scope — create a fresh
   `Engine.task(...)`. Stale-handle behaviour is defect ZC-D01.
