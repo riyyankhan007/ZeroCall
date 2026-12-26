@@ -147,3 +147,35 @@ PARTIAL = evidenced on synthetic layouts / single platform only.
 
 **Release decision: NO-GO.** Preview only until every RG PASS with
 exact-commit evidence + founder approval.
+
+## Slice-C addendum (2026-12-26, evidence/defect/DX)
+
+Added by the evidence slice; rows above unchanged (parallel lead owns
+core/Python/benchmark edits). Candidate identity at inspection: HEAD
+`ca5ef9ca1585fd272925b6d245b470214e509ef5`, working tree **dirty**
+(core, Python facade, benchmarks, CI, constitution and this matrix all
+modified; `_native.abi3.so` built 2026-12-26 04:27 UTC predates the
+facade edits, so runtime evidence in `evidence/` is pinned to file
+hashes in `evidence/manifest.json`, not to a clean commit). No status
+above is upgraded by this addendum.
+
+- Defect register: `docs/defect-register.md` (ZC-D01..ZC-D11: stale
+  handles, shadow pre-callback raise, Python routing, FFI gold
+  defaults, matrix vocabulary, strict compare, FFI fuzz, soak,
+  baseline, callback semantics, miss explanations/stats denominators).
+  Several are PARTIALLY_MITIGATED in the dirty tree, unverified.
+- Evidence bundle: `evidence/` (`README.md`, `manifest.json`,
+  `release-gates.json`, per-run JSON). Classifications: `measured` /
+  `synthetic` / `blocked` / `not_verified`. Synthetic mechanics never
+  count as real-workload evidence.
+- New runnable checks: `scripts/perf_soak.py` (1M hit ops + 100k miss
+  ops at concurrency 1/8/32, RSS, labelled baselines),
+  `scripts/security_audit.py` (exit 1 today: FFI gold defaults ZC-D04,
+  scope coercion + unwrap ZC-D07; gitleaks NOT_RUN locally),
+  `scripts/ffi_fuzz.py` (seeded malformed-input harness; not
+  coverage-guided fuzzing).
+- Vocabulary defect (ZC-D05): `PARTIAL` above is not a constitutional
+  status (Art. 1.5: PASS/FAIL/BLOCKED/NOT_RUN/NOT_APPLICABLE). Until
+  rows are rewritten, read every PARTIAL as **not PASS** for gate
+  purposes.
+- RG-03, RG-10, RG-11 remain BLOCKED. **Release decision: NO-GO.**
