@@ -7,6 +7,13 @@ Two different things live here. Do not mix them up:
 | `run_benchmark.py` | generated (synthetic) | local stub | mechanics only (hit = 0 calls, miss = 1, local latency). **Not** provider savings/accuracy evidence. |
 | `real_workload.py --self-test` | generated (synthetic) | in-process stub | harness smoke test. **Not** real evidence; RG-03 stays BLOCKED. |
 | `real_workload.py` (real mode) | **your** dataset | **your** function | user-attested real-workload measurement. Still not independently verified; RG-03 needs founder/independent review. |
+| `workloads/run_workloads.py` | generated (synthetic, 3 families x 10k unseen) | deterministic parser simulating a provider | mechanics only: exact-cache vs handwritten-regex vs ZeroCall coverage/accounting. **Not** provider evidence; RG-03 BLOCKED. |
+
+Correctness counting everywhere in this directory is strict and
+schema-aware (`strict_compare.py`): `bool != int`, `float != int`
+(`1.0 != 1`), missing field != null, extra fields and nested values
+exact. Python `==` is never used to count a result correct, because
+`True == 1` would hide a wrong-typed false accept.
 
 Release status is **NO-GO** (preview, not published) until every RG gate
 passes with evidence from the exact candidate commit. In particular

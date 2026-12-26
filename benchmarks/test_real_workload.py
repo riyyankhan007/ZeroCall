@@ -133,6 +133,32 @@ class AccountingTest(unittest.TestCase):
         self.assertEqual(report["rg03"]["status"], "BLOCKED")
         self.assertFalse(report["rg03"]["pass"])
 
+    def test_bool_amount_counted_incorrect_not_equal_to_int(self):
+        # True == 1 in Python: a ==-based harness would count these
+        # shadow results correct. Strict schema-aware counting must not.
+        def rec(i, split):
+            text = f"Invoice: INV-{i}\nAmount paise: 1\n"
+            return rw.Record(text=text, split=split, line_no=i,
+                             input_hash=f"{i:064x}",
+                             expected={"invoice_id": f"INV-{i}",
+                                       "amount_paise": 1})
+        records = ([rec(i, "train") for i in range(3)]
+                   + [rec(1000 + i, "holdout") for i in range(299)]
+                   + [rec(5000 + i, "live") for i in range(11)])
+
+        def bool_callback(text):
+            return {"invoice_id": text.split()[1], "amount_paise": True}
+
+        config = rw.Config(kind="self-test", shadow_count=10, audit_count=0,
+                           declared_label_calls=0, max_callback_calls=11)
+        report = rw.run_measurement(records, rw.SELF_TEST_SCHEMA,
+                                    bool_callback, config, fake_factory)
+        shadow = report["phases"]["shadow"]
+        self.assertEqual((shadow["correct"], shadow["incorrect"]), (0, 10))
+        cats = report["correctness"]["mismatch_categories"]
+        self.assertTrue(any("amount_paise" in k and "type_mismatch" in k
+                            for k in cats), cats)
+
     def test_approval_blocked_with_tiny_holdout(self):
         records, meta = rw.load_dataset(
             HERE / "fixtures" / "real_workload_tiny.jsonl",
