@@ -1,11 +1,11 @@
 # ZeroCall defect register (ZC-CONST-001 rev 1.0)
 
-Snapshot: code inspection + local probes on 2026-12-26 (Linux x86_64,
-Python 3.12.3), git HEAD `ca5ef9ca1585fd272925b6d245b470214e509ef5`,
-**working tree dirty** — a parallel lead was editing core/Python/
-benchmarks during inspection, so file:line references and statuses are
-pinned to that moment, not to a release candidate. Evidence:
-`evidence/manifest.json`. **Release decision: NO-GO** (RG-03/RG-10/RG-11
+Update 2026-12-26 defect-fix candidate (base `51087e8`): D01-D07,D10,D11
+fixes implemented with regression tests; local verification Rust 66,
+Python 82, benchmarks 28, clippy clean, gitleaks clean. Closure still
+requires CI green on the exact pushed candidate (see evidence/release/).
+D08 multi-hour soak NOT_VERIFIED (bounded soak only); D09/RG-03 BLOCKED
+(no real provider). Original snapshot below retained for history. **Release decision: NO-GO** (RG-03/RG-10/RG-11
 BLOCKED, plus open defects below; constitution Art. 1.6/9: no known
 defect in released scope).
 
@@ -18,17 +18,17 @@ recorded in `evidence/` — not when code merely looks fixed.
 
 | ID | Defect | Severity | Status | Constitution |
 |---|---|---|---|---|
-| ZC-D01 | Stale `Task` handles: mode cache, clear, resurrection after re-register | High | PARTIALLY_MITIGATED (wrapper verified; stats resurrection open) | E10, L12, ZC-009 |
-| ZC-D02 | Shadow with stale/cross-task candidate raises before callback (0 calls) | Critical | PARTIALLY_MITIGATED (clear path fixed; cross-task open) | E03, E05 |
-| ZC-D03 | Python owns routing/mode dispatch; two handles diverge | Medium | PARTIALLY_MITIGATED (mode re-read verified) | ZC-001, ZC-018 |
-| ZC-D04 | FFI `label_source="gold"` defaults bypass ADR-010 | Critical | OPEN | L05, L08, ZC-007 |
-| ZC-D05 | Requirements matrix: non-constitutional status vocab, stale identity | Medium | PARTIALLY_MITIGATED (this slice) | Art. 1.5, Art. 11 |
-| ZC-D06 | Strict compare gaps: shadow denominators, benchmark `==`, subclasses | High | OPEN | E06, L04, P05 |
-| ZC-D07 | FFI fuzz absent; scope coercion, unwrap, allocation-before-limit | High | PARTIALLY_MITIGATED (harness added) | P03, P06, E07 |
-| ZC-D08 | Soak/concurrency evidence thin; GIL-bound, no 32-worker/RSS-growth data | Medium | PARTIALLY_MITIGATED (script added) | P02, RG-07 |
-| ZC-D09 | Baseline inadequate: stub only, stale synthetic results file | High | OPEN | ZC-014, RG-03/04/05 |
-| ZC-D10 | Callback semantics: surrogate/shadow raise pre-callback, kwargs, forged ids | Critical | OPEN | E03, E05, E07, E11 |
-| ZC-D11 | Miss explanations incomplete in SDK; stats denominators wrong | Medium | PARTIALLY_MITIGATED (explain verified; denominators/kill-switch open) | E05, P05, Art. 5 |
+| ZC-D01 | Stale `Task` handles: mode cache, clear, resurrection after re-register | High | FIXED_LOCAL (incarnation token all methods; CI pending) | E10, L12, ZC-009 |
+| ZC-D02 | Shadow with stale/cross-task candidate raises before callback (0 calls) | Critical | FIXED_LOCAL (route() callback exactly once; CI pending) | E03, E05 |
+| ZC-D03 | Python owns routing/mode dispatch; two handles diverge | Medium | FIXED_LOCAL (atomic Rust route(); CI pending) | ZC-001, ZC-018 |
+| ZC-D04 | FFI `label_source="gold"` defaults bypass ADR-010 | Critical | FIXED_LOCAL (required arg; CI pending) | L05, L08, ZC-007 |
+| ZC-D05 | Requirements matrix: non-constitutional status vocab, stale identity | Medium | FIXED_LOCAL (constitutional vocab; CI pending) | Art. 1.5, Art. 11 |
+| ZC-D06 | Strict compare gaps: shadow denominators, benchmark `==`, subclasses | High | FIXED_LOCAL (CI pending) | E06, L04, P05 |
+| ZC-D07 | FFI fuzz absent; scope coercion, unwrap, allocation-before-limit | High | FIXED_LOCAL (cargo-fuzz + FFI hardening; CI pending) | P03, P06, E07 |
+| ZC-D08 | Soak/concurrency evidence thin; GIL-bound, no 32-worker/RSS-growth data | Medium | OPEN (bounded soak only; multi-hour NOT_VERIFIED) | P02, RG-07 |
+| ZC-D09 | Baseline inadequate: stub only, stale synthetic results file | High | OPEN (RG-03 BLOCKED, real provider needed) | ZC-014, RG-03/04/05 |
+| ZC-D10 | Callback semantics: surrogate/shadow raise pre-callback, kwargs, forged ids | Critical | FIXED_LOCAL (CI pending) | E03, E05, E07, E11 |
+| ZC-D11 | Miss explanations incomplete in SDK; stats denominators wrong | Medium | FIXED_LOCAL (explain+kill switch+denominators; CI pending) | E05, P05, Art. 5 |
 
 ## ZC-D01 — Stale Task handles
 
