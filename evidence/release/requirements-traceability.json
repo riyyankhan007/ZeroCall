@@ -1,0 +1,254 @@
+{
+  "schema": "zerocall-requirements-traceability/1",
+  "generated_at_utc": "2026-12-26T11:21:58Z",
+  "candidate_git_head": "51087e8645ce7738a9fdf08f96b3bfc6f2574758",
+  "working_tree_dirty": true,
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "machine": "x86_64",
+    "cpu_count": 4
+  },
+  "release_decision": "NO-GO",
+  "source": "docs/requirements-matrix.md",
+  "requirements": [
+    {
+      "id": "ZC-001",
+      "requirement": "Rust owns routing/synthesis/compiler/VM/validation/registry/evaluation/limits/metrics",
+      "status": "FAIL",
+      "evidence": "`crates/zerocall-core/src/` (structure), `python/zerocall/_api.py` (thin facade)",
+      "limits": "Python facade still owns mode dispatch and shadow/observe bookkeeping (ZC-008 defects there fixed in `084e0aa`). No line-by-line audit in this pass.",
+      "note": null
+    },
+    {
+      "id": "ZC-002",
+      "requirement": "Embedded, provider-neutral, no network",
+      "status": "FAIL",
+      "evidence": "`crates/zerocall-core/Cargo.toml` (deps: serde, serde_json, sha2 only); `tests/python/test_zerocall.py::PrivacyTelemetryTest` (no files written, no raw data in stats)",
+      "limits": "Dependency/code inspection only; no network-sandbox or binary audit run.",
+      "note": null
+    },
+    {
+      "id": "ZC-003",
+      "requirement": "Hit = 0 callback calls, miss = exactly 1",
+      "status": "PASS",
+      "evidence": "`tests/python/test_zerocall.py` (`test_serve_unseen_hit_zero_callback_miss_once`, `test_miss_calls_callback_exactly_once_per_input`, oversized-miss, clear-miss, benchmark hit/miss callback counts)",
+      "limits": "Python SDK surface, synthetic layouts only.",
+      "note": null
+    },
+    {
+      "id": "ZC-004",
+      "requirement": "Learn reusable operations for unseen inputs, never answer caching",
+      "status": "FAIL",
+      "evidence": "`crates/zerocall-core/src/learning.rs`, `vm.rs`; unseen-value hits in Python tests + synthetic benchmark (3 families \u00d7 10k unseen)",
+      "limits": "Synthetic formats only; one literal-layout rule family. No real-workload generalisation evidence.",
+      "note": null
+    },
+    {
+      "id": "ZC-005",
+      "requirement": "Restricted data-only DSL",
+      "status": "FAIL",
+      "evidence": "`crates/zerocall-core/src/dsl.rs`, `compiler.rs`; import-tamper tests in `tests/python/test_zerocall.py::IsolationLifecycleTest`",
+      "limits": "Import validation evidenced from Python; DSL validator internals not re-audited in this pass.",
+      "note": null
+    },
+    {
+      "id": "ZC-006",
+      "requirement": "Fail closed",
+      "status": "PASS",
+      "evidence": "`tests/python/test_zerocall.py::FailClosedTest` (14 layout deviations, i64 bounds, oversized, non-canonical ints all miss); `crates/zerocall-core/tests/integration.rs::misses_fail_closed` (not re-run here)",
+      "limits": "Python-level evidence at baseline; conflict-abstain evidenced only in Rust test, NOT_RUN here.",
+      "note": null
+    },
+    {
+      "id": "ZC-007",
+      "requirement": "Independent gold holdout + explicit promotion, default OFF, \u2265299 gold accepted, zero false accepts",
+      "status": "PASS",
+      "evidence": "`tests/python/test_zerocall.py::GoldGateTest` (298 rejected, 299 accepted, 299+abstains accepted, 1 false accept rejected, train-overlap/duplicate/empty holdout rejected, teacher propose-only, report\u2194candidate binding, default mode off; ADR-010: fit defaults teacher, evaluate requires explicit label_source, `LabelProvenanceDxTest`)",
+      "limits": "Synthetic gold generated from the same layout as training; independence is procedural (no overlap), not distributional.",
+      "note": null
+    },
+    {
+      "id": "ZC-008",
+      "requirement": "Callback semantics preserved; exceptions propagate unchanged; bool != int",
+      "status": "FAIL",
+      "evidence": "Passing Python tests: exception identity + single call in all 4 modes, BaseException propagation, result-identity passthrough, bool rejected in fit and in `Policy(max_input_bytes=True)`, typed `ZeroCallError` from Engine/decide/import/garbage candidate-report, shadow/observe bookkeeping never discards callback result (bool/float/huge-int/None fields, oversized retained input) -- defects fixed in `084e0aa`, now regression tests",
+      "limits": "Python SDK surface only in this pass; Rust suite NOT_RUN here, pending integration.",
+      "note": null
+    },
+    {
+      "id": "ZC-009",
+      "requirement": "Scope/tenant isolation, clear",
+      "status": "FAIL",
+      "evidence": "`tests/python/test_zerocall.py::IsolationLifecycleTest` (namespace/name/version/schema_version/policy_revision isolation, scope-bound artifact import, clear \u2192 miss + exactly-one callback, re-registration clean)",
+      "limits": "After `clear()`, the old handle's `stats()`/`fit()`/`set_mode()` raise \"not found\" and `task.mode` is stale (still reports pre-clear mode); fail-closed but inconsistent. Single-process only.",
+      "note": null
+    },
+    {
+      "id": "ZC-010",
+      "requirement": "No telemetry; no retention by default",
+      "status": "FAIL",
+      "evidence": "`PrivacyTelemetryTest` (no files, no raw input/output in `stats()`); observe retains 0 by default, counted when explicitly enabled; `Engine` snapshots `Policy` so post-creation mutation cannot enable retention (fixed `084e0aa`, regression test); README documents export literals",
+      "limits": "No network audit (see ZC-002). Exported artifacts contain rule literals by design.",
+      "note": null
+    },
+    {
+      "id": "ZC-011",
+      "requirement": "Bounded everything",
+      "status": "FAIL",
+      "evidence": "`crates/zerocall-core/src/policy.rs`; Python tests: exact byte-limit boundary, oversized miss/fit rejection, i64 capture bounds",
+      "limits": "Only `max_input_bytes` is exposed/tested from Python; other limits (rules, candidates, retained examples, holdout size) not evidenced from the SDK in this pass.",
+      "note": null
+    },
+    {
+      "id": "ZC-012",
+      "requirement": "Immutable snapshots, no unsafe in core",
+      "status": "FAIL",
+      "evidence": "`crates/zerocall-core/src/lib.rs` (`#![forbid(unsafe_code)]`); Python `ConcurrencyTest` (8 threads \u00d7 200 hits, 1600/1600, stats consistent)",
+      "limits": "Snapshot/lock design not re-audited; PyO3 adapter crate is outside the `forbid(unsafe_code)` core.",
+      "note": null
+    },
+    {
+      "id": "ZC-013",
+      "requirement": "Tests pass",
+      "status": "FAIL",
+      "evidence": "Python: 66 ran, all passed (command above; pending integration re-verification). Rust: adversarial/integration suites exist at `084e0aa`",
+      "limits": "Rust suite NOT_RUN in this pass, so no combined pass claim; final counts pending integration on exact candidate commit.",
+      "note": null
+    },
+    {
+      "id": "ZC-014",
+      "requirement": "Honest reproducible benchmarks incl. overhead",
+      "status": "FAIL",
+      "evidence": "`benchmarks/run_benchmark.py` (synthetic, labelled in output: `kind: synthetic-mechanics-only`, `real_provider_evidence: false`; hit/miss/baseline p50/p95/p99 nearest-rank, callback counts, failures, seed, host, git commit). Run at seed 0, n=10000 (pre-`084e0aa` pass; pending integration re-run): hit p95 \u2248 0.0030 ms, miss p95 \u2248 0.0025 ms, callback-only baseline p95 \u2248 0.0002 ms, 0 failures, hit callbacks 0, miss callbacks 10000/family",
+      "limits": "Synthetic stub callback only \u2014 **no real provider, workload, cost or accuracy evidence; that part is BLOCKED** on a real repetitive workload + provider budget. Committed `benchmarks/results-synthetic.json` predates the current script schema; regenerate with `--json-out` rather than quoting it.",
+      "note": null
+    },
+    {
+      "id": "ZC-015",
+      "requirement": "Zero mandatory Python deps; wheel",
+      "status": "FAIL",
+      "evidence": "`pyproject.toml` (`dependencies = []`, maturin abi3-py310); prebuilt `target/wheels/zerocall-0.1.0-cp310-abi3-manylinux_2_34_x86_64.whl` = 431,736 bytes (2026-12-26 rebuild)",
+      "limits": "Rebuilt and clean-venv-installed 2026-12-26 (Linux x86_64, Python 3.12); Windows/macOS/other CPython CI-only, NOT_RUN locally.",
+      "note": null
+    },
+    {
+      "id": "ZC-016",
+      "requirement": "No unauthorised publishing",
+      "status": "PASS",
+      "evidence": "Local git only; README states not published",
+      "limits": "Process claim; no registry check performed.",
+      "note": null
+    },
+    {
+      "id": "ZC-017",
+      "requirement": "Correctness over coverage/speed/size",
+      "status": "FAIL",
+      "evidence": "Abstention/fail-closed design + `FailClosedTest`; gold gate rejects on any false accept",
+      "limits": "Design intent evidenced by tests above; not yet evidenced beyond synthetic layouts.",
+      "note": null
+    },
+    {
+      "id": "ZC-018",
+      "requirement": "One engine, thin adapters",
+      "status": "FAIL",
+      "evidence": "Repo structure: `crates/zerocall-core` + `crates/zerocall-python` + `python/zerocall/`",
+      "limits": "Only one adapter (Python) exists; \"across languages\" is unproven. Python facade carries mode/bookkeeping logic (see ZC-001).",
+      "note": null
+    },
+    {
+      "id": "RG-01",
+      "requirement": "Accuracy/behavior",
+      "status": "FAIL",
+      "evidence": "141 tests pass, zero false accepts synthetic gold; no real gold suite",
+      "limits": "",
+      "note": null
+    },
+    {
+      "id": "RG-02",
+      "requirement": "Rust quality",
+      "status": "FAIL",
+      "evidence": "fmt/clippy/test PASS exact tree; cargo-audit/license CI-wired, local result in handoff",
+      "limits": "",
+      "note": null
+    },
+    {
+      "id": "RG-03",
+      "requirement": ">=70% real net reduction",
+      "status": "BLOCKED",
+      "evidence": "Harness ready (`benchmarks/real_workload.py`); no real workload/provider budget",
+      "limits": "",
+      "note": null
+    },
+    {
+      "id": "RG-04",
+      "requirement": "Hit p95 <1ms",
+      "status": "FAIL",
+      "evidence": "Synthetic Python hit p95 ~0.0032 ms; reference-host/real workload pending",
+      "limits": "",
+      "note": null
+    },
+    {
+      "id": "RG-05",
+      "requirement": "Miss overhead p95 <1ms",
+      "status": "FAIL",
+      "evidence": "Synthetic miss p95 ~0.0026 ms",
+      "limits": "",
+      "note": null
+    },
+    {
+      "id": "RG-06",
+      "requirement": "Wheel <2MiB/platform",
+      "status": "FAIL",
+      "evidence": "Linux wheel 431,736 B; per-platform CI assert wired, run pending",
+      "limits": "",
+      "note": null
+    },
+    {
+      "id": "RG-07",
+      "requirement": "Resources/RSS",
+      "status": "FAIL",
+      "evidence": "Caps/concurrency/malformed tests pass; RSS script CI-wired, no growth study",
+      "limits": "",
+      "note": null
+    },
+    {
+      "id": "RG-08",
+      "requirement": "Clean wheel/CPython/platform",
+      "status": "FAIL",
+      "evidence": "Linux 3.12 local clean-venv PASS 2026-12-26; CI 3 OS x 3.10-3.13 + clean venv wired, run pending (venv fix for run 51850017059)",
+      "limits": "",
+      "note": null
+    },
+    {
+      "id": "RG-09",
+      "requirement": "Security/privacy",
+      "status": "FAIL",
+      "evidence": "Privacy tests, gitleaks+cargo-audit+license CI gates; local audit per handoff",
+      "limits": "",
+      "note": null
+    },
+    {
+      "id": "RG-10",
+      "requirement": "Docs/independent review",
+      "status": "BLOCKED",
+      "evidence": "Matrix/ADR-010 updated; independent review pending",
+      "limits": "",
+      "note": null
+    },
+    {
+      "id": "RG-11",
+      "requirement": "Namespace/founder GO",
+      "status": "BLOCKED",
+      "evidence": "Namespace unverified; no publish GO",
+      "limits": "",
+      "note": null
+    }
+  ],
+  "status_counts": {
+    "BLOCKED": 3,
+    "FAIL": 22,
+    "PASS": 4
+  },
+  "note": "PARTIAL never counts as PASS toward any RG gate."
+}

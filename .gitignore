@@ -2,3 +2,19 @@
 __pycache__/
 *.pyc
 .venv/
+# Built native extensions and local run outputs are never committed;
+# wheels are built per platform in CI (RG-06/RG-08).
+*.so
+*.pyd
+*.dylib
+*.whl
+*.out
+bench.out
+example.out
+self-test.json
+synthetic.json
+
+# cargo-fuzz build/crash output (seed corpus under fuzz/corpus/ is committed)
+fuzz/target/
+fuzz/artifacts/
+fuzz/coverage/

@@ -1,0 +1,38 @@
+[package]
+name = "zerocall-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Detached from the root workspace: fuzzing needs nightly + libFuzzer
+# and must never slow or break the stable workspace build/CI jobs.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+zerocall-core = { path = "../crates/zerocall-core" }
+
+[[bin]]
+name = "vm_execute"
+path = "fuzz_targets/vm_execute.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "import_artifact"
+path = "fuzz_targets/import_artifact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dsl_validate"
+path = "fuzz_targets/dsl_validate.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = true

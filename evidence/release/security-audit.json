@@ -1,0 +1,100 @@
+{
+  "schema": "zerocall-security-audit/1",
+  "generated_at_utc": "2026-12-26T11:21:58Z",
+  "candidate_git_head": "51087e8645ce7738a9fdf08f96b3bfc6f2574758",
+  "working_tree_dirty": true,
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "machine": "x86_64",
+    "cpu_count": 4
+  },
+  "release_decision": "NO-GO",
+  "audit_result": "NOT_RUN",
+  "checks": [
+    {
+      "name": "core-unsafe",
+      "status": "pass",
+      "detail": "forbid(unsafe_code)=present; 0 unsafe construct(s) in core src",
+      "findings": []
+    },
+    {
+      "name": "core-surface",
+      "status": "pass",
+      "detail": "no network/process/eval/url/filesystem-write surface in core or Python facade",
+      "findings": []
+    },
+    {
+      "name": "ffi-gold-default",
+      "status": "pass",
+      "detail": "no gold default at FFI layer",
+      "findings": []
+    },
+    {
+      "name": "ffi-scope-coercion",
+      "status": "pass",
+      "detail": "scope fields strictly typed",
+      "findings": []
+    },
+    {
+      "name": "ffi-unwrap",
+      "status": "pass",
+      "detail": "no unwrap/expect/panic in FFI adapter",
+      "findings": []
+    },
+    {
+      "name": "dependencies",
+      "status": "pass",
+      "detail": "core deps ['serde', 'serde_json', 'sha2']; python dependencies=[]; license Apache-2.0",
+      "findings": []
+    },
+    {
+      "name": "secret-patterns",
+      "status": "pass",
+      "detail": "59 tracked text files scanned, 0 credential-shape hit(s) (locations only; rotate anything real)",
+      "findings": []
+    },
+    {
+      "name": "licenses",
+      "status": "pass",
+      "detail": "PASS license check: 33 packages, all licenses allowlisted",
+      "findings": []
+    },
+    {
+      "name": "cargo-audit",
+      "status": "pass",
+      "detail": "offline advisory DB;     Scanning Cargo.lock for vulnerabilities (33 crate dependencies)",
+      "findings": []
+    },
+    {
+      "name": "gitleaks",
+      "status": "not_run",
+      "detail": "gitleaks not installed (CI pins 8.30.1); secret-patterns above is a weaker local substitute",
+      "findings": []
+    }
+  ],
+  "summary": {
+    "pass": [
+      "core-unsafe",
+      "core-surface",
+      "ffi-gold-default",
+      "ffi-scope-coercion",
+      "ffi-unwrap",
+      "dependencies",
+      "secret-patterns",
+      "licenses",
+      "cargo-audit"
+    ],
+    "fail": [],
+    "not_run": [
+      "gitleaks"
+    ]
+  },
+  "gitleaks": {
+    "result": "clean",
+    "config": ".gitleaks.toml (rule-scoped AND allowlist: generic-api-key + evidence/*.json path + 64-hex SHA-256 shape only; checksums are digests, not credentials)",
+    "note": "clean only when the caller actually ran `gitleaks detect` on this tree/history and passed --gitleaks-result clean"
+  },
+  "ffi_fuzz_result": "PASS",
+  "note": "Static checks do not prove absence of vulnerabilities; open audit FAILs keep RG-09 from PASS."
+}

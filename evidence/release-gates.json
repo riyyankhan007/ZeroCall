@@ -1,0 +1,88 @@
+{
+  "schema": "zerocall-release-gates/1",
+  "generated_at_utc": "2026-12-26T10:15:51Z",
+  "constitution": "ZC-CONST-001 rev 1.0",
+  "candidate_git_head": "ca5ef9ca1585fd272925b6d245b470214e509ef5",
+  "working_tree_dirty": true,
+  "note": "Status vocabulary per constitution Art. 1.5/9. PARTIAL in docs/requirements-matrix.md is not PASS (defect ZC-D05). Evidence pinned in evidence/manifest.json.",
+  "gates": [
+    {
+      "id": "RG-01",
+      "name": "Accuracy and behavior",
+      "status": "NOT_RUN",
+      "classification": "synthetic",
+      "evidence": "68 Python + 28 harness tests pass locally; zero false accepts on synthetic gold only; open defects ZC-D02/D04/D06/D10; no real gold suite"
+    },
+    {
+      "id": "RG-02",
+      "name": "Rust quality",
+      "status": "NOT_RUN",
+      "classification": "not_verified",
+      "evidence": "fmt/clippy/cargo test not run in slice C (moving tree); cargo-audit offline + licenses PASS in evidence/security-audit.json; known open defects remain"
+    },
+    {
+      "id": "RG-03",
+      "name": "Net inference reduction >=70% real workload",
+      "status": "BLOCKED",
+      "classification": "blocked",
+      "evidence": "No real workload/gold labels/provider budget; synthetic mechanics only (evidence/perf-soak.json, synthetic-benchmark.json)"
+    },
+    {
+      "id": "RG-04",
+      "name": "Hot hit p95 <1ms",
+      "status": "NOT_RUN",
+      "classification": "synthetic",
+      "evidence": "Synthetic SDK hit p95 0.008092 ms (n=20000, this host) -- under target synthetically; declared reference host + real workload pending"
+    },
+    {
+      "id": "RG-05",
+      "name": "Miss overhead p95 <1ms",
+      "status": "NOT_RUN",
+      "classification": "synthetic",
+      "evidence": "Synthetic miss p95 0.00648 ms vs stub baseline p95 0.000361 ms; reference host pending"
+    },
+    {
+      "id": "RG-06",
+      "name": "Wheel <2MiB per platform",
+      "status": "NOT_RUN",
+      "classification": "not_verified",
+      "evidence": "Local Linux wheel 431736 bytes but stale vs rebuilt native (866856 bytes); per-platform wheels not evidenced locally"
+    },
+    {
+      "id": "RG-07",
+      "name": "Resources/RSS",
+      "status": "NOT_RUN",
+      "classification": "synthetic",
+      "evidence": "3M hits + 300k misses at 1/8/32 + 1.8M-op 10s soak, invariants held, sampled RSS peak 24.59 MiB phases / 24.95 MiB soak; caps/concurrency on other platforms pending"
+    },
+    {
+      "id": "RG-08",
+      "name": "Clean wheel/CPython/platform integration",
+      "status": "NOT_RUN",
+      "classification": "not_verified",
+      "evidence": "In-tree module only in slice C; clean-venv/multi-platform CI-wired, not evidenced here"
+    },
+    {
+      "id": "RG-09",
+      "name": "Security/privacy",
+      "status": "FAIL",
+      "classification": "measured",
+      "evidence": "evidence/security-audit.json FAIL: FFI gold defaults (ZC-D04), scope coercion + unwrap (ZC-D07); gitleaks not_run; licenses/cargo-audit/secret-patterns/unsafe/surface pass"
+    },
+    {
+      "id": "RG-10",
+      "name": "Documentation/independent review",
+      "status": "BLOCKED",
+      "classification": "blocked",
+      "evidence": "Matrix/defect register/evidence updated in slice C; independent review pending (no reviewer assigned/available in this slice)"
+    },
+    {
+      "id": "RG-11",
+      "name": "Publication authority",
+      "status": "BLOCKED",
+      "classification": "blocked",
+      "evidence": "Package namespace/ownership unverified; no founder GO for any exact commit/artifact; nothing published in this slice"
+    }
+  ],
+  "release_decision": "NO-GO"
+}

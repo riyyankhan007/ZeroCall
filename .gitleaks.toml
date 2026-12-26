@@ -1,0 +1,35 @@
+# ZeroCall secret-scan config. Extends the gitleaks default ruleset;
+# no rule is disabled or weakened. The single allowlist below exists
+# for one proven false positive and is scoped as narrowly as gitleaks
+# allows: rule AND path AND secret-shape must all match.
+title = "ZeroCall gitleaks config"
+
+[extend]
+useDefault = true
+
+# False positive: evidence/manifest.json maps source paths to their
+# SHA-256 checksums, e.g.
+#   "python/zerocall/_api.py": "c6a1acfa...d2657"  (64 lowercase hex)
+# The generic-api-key rule fires on the "_api" in the *key* and reports
+# the checksum as the secret. A SHA-256 digest of a public source file
+# is not a credential: it is one-way, and the file it identifies is in
+# this repo. The allowlist is therefore attached to that one rule and
+# restricted to values that are exactly a 64-char lowercase-hex digest
+# inside evidence JSON (the generated checksum manifests).
+# condition = "AND" is load-bearing: with the default OR, either the
+# path or the shape alone would suppress findings. Verified with
+# `gitleaks detect --no-git` on planted copies: a non-hex api_key in
+# evidence/*.json is still reported, the same 64-hex value under an
+# _api.py key outside evidence/ is still reported, and the checksum
+# inside evidence/ is not. (Top-level [[allowlists]] AND did not hold
+# in gitleaks 8.28 -- it suppressed the non-hex key too -- hence the
+# rule-level allowlist, which does.)
+[[rules]]
+id = "generic-api-key"
+
+[rules.allowlist]
+description = "SHA-256 checksums in generated evidence JSON are digests, not credentials"
+condition = "AND"
+paths = ['''^evidence/(.*/)?[^/]+\.json$''']
+regexTarget = "secret"
+regexes = ['''^[0-9a-f]{64}$''']

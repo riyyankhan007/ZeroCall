@@ -1,0 +1,102 @@
+{
+  "schema": "zerocall-optimized-results/1",
+  "generated_at_utc": "2026-12-26T11:21:58Z",
+  "candidate_git_head": "51087e8645ce7738a9fdf08f96b3bfc6f2574758",
+  "working_tree_dirty": true,
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "machine": "x86_64",
+    "cpu_count": 4
+  },
+  "release_decision": "NO-GO",
+  "classification": "synthetic",
+  "synthetic_families": {
+    "invoice": {
+      "hit": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 0,
+        "p50_ms": 0.005318,
+        "p95_ms": 0.005488,
+        "p99_ms": 0.013721,
+        "min_ms": 0.005128,
+        "max_ms": 0.171978,
+        "expected_callback_calls": 0
+      },
+      "miss": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.003936,
+        "p95_ms": 0.004046,
+        "p99_ms": 0.00663,
+        "min_ms": 0.003815,
+        "max_ms": 0.170476,
+        "expected_callback_calls": 10000
+      }
+    },
+    "log": {
+      "hit": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 0,
+        "p50_ms": 0.005067,
+        "p95_ms": 0.005208,
+        "p99_ms": 0.01348,
+        "min_ms": 0.004897,
+        "max_ms": 0.109124,
+        "expected_callback_calls": 0
+      },
+      "miss": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.003796,
+        "p95_ms": 0.003926,
+        "p99_ms": 0.007482,
+        "min_ms": 0.003675,
+        "max_ms": 0.043305,
+        "expected_callback_calls": 10000
+      }
+    },
+    "support": {
+      "hit": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 0,
+        "p50_ms": 0.005218,
+        "p95_ms": 0.005358,
+        "p99_ms": 0.0131,
+        "min_ms": 0.005048,
+        "max_ms": 0.073951,
+        "expected_callback_calls": 0
+      },
+      "miss": {
+        "n": 10000,
+        "correct": 10000,
+        "incorrect": 0,
+        "failures": 0,
+        "callback_calls": 10000,
+        "p50_ms": 0.004006,
+        "p95_ms": 0.004146,
+        "p99_ms": 0.004427,
+        "min_ms": 0.003796,
+        "max_ms": 0.16027,
+        "expected_callback_calls": 10000
+      }
+    }
+  },
+  "invariants_ok": true,
+  "limits": "Hit = zero callback calls on synthetic layouts; not a real-workload reduction claim (RG-03 BLOCKED)."
+}

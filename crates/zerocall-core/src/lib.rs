@@ -21,7 +21,9 @@ pub use dsl::{
 pub use evaluation::Report;
 pub use metrics::Stats;
 pub use policy::{Limits, Policy};
+pub use policy::{MAX_HOLDOUT_BYTES, MAX_HOLDOUT_EXAMPLES};
 pub use registry::{Engine, MAX_SIMULTANEOUS_FITS_PER_ENGINE, MAX_SIMULTANEOUS_FITS_PER_TASK};
+pub use router::{RouteDecision, RouteInput};
 pub use types::{
     Decision, Error, Example, ExplainReason, Explanation, FieldType, LabelSource, Mode, Output,
     Result, Schema, Scope, Value,

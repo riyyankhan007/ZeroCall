@@ -1,0 +1,54 @@
+{
+  "schema": "zerocall-benchmark-manifest/1",
+  "generated_at_utc": "2026-12-26T11:21:58Z",
+  "candidate_git_head": "51087e8645ce7738a9fdf08f96b3bfc6f2574758",
+  "working_tree_dirty": true,
+  "host": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "python": "3.12.3",
+    "machine": "x86_64",
+    "cpu_count": 4
+  },
+  "release_decision": "NO-GO",
+  "benchmarks": [
+    {
+      "id": "synthetic",
+      "path": "benchmarks/run_benchmark.py",
+      "classification": "synthetic",
+      "invariants_ok": true,
+      "families": [
+        "invoice",
+        "log",
+        "support"
+      ]
+    },
+    {
+      "id": "perf-soak",
+      "path": "scripts/perf_soak.py",
+      "classification": "synthetic",
+      "invariants_ok": true
+    },
+    {
+      "id": "concurrency",
+      "path": "scripts/concurrency_bench.py",
+      "classification": "synthetic",
+      "invariants_ok": null,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "soak",
+      "path": "scripts/soak.py",
+      "classification": "synthetic",
+      "invariants_ok": null,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "real-workload",
+      "path": "benchmarks/real_workload.py",
+      "classification": "blocked",
+      "status": "BLOCKED",
+      "blocker": "no real workload + provider budget (RG-03)"
+    }
+  ],
+  "note": "All measured benchmarks are synthetic mechanics evidence only."
+}
