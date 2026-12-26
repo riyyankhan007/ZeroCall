@@ -959,6 +959,7 @@ impl Engine {
             state: CandidateState::Candidate,
             train_input_hashes,
             support: 0,
+            diagnostics: Default::default(),
         };
         candidate.validate_identity()?;
         let limits = self.policy.limits.clone();

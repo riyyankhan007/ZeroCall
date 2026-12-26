@@ -78,6 +78,11 @@ class Candidate:
         #: Provenance asserted at fit time; None for imported artifacts
         #: (untrusted until fresh gold evaluation + approval).
         self.label_source = label_source
+        #: Privacy-safe learning diagnostics (counts + reason codes).
+        try:
+            self.diagnostics: dict = json.loads(info.get("diagnostics_json") or "{}")
+        except ValueError:
+            self.diagnostics = {}
 
     def __repr__(self) -> str:
         return (f"Candidate(id={self.id!r}, rules={self.rules}, "
@@ -101,9 +106,19 @@ class Report:
         self._json: str = info["json"]
         # Provenance as recorded by the core, not as claimed by the caller.
         try:
-            self.label_source: Optional[str] = json.loads(self._json).get("label_source")
+            parsed = json.loads(self._json)
+            self.label_source: Optional[str] = parsed.get("label_source")
+            self.per_rule_accepted_correct: dict = parsed.get(
+                "per_rule_accepted_correct", {})
+            self.per_rule_accepted_incorrect: dict = parsed.get(
+                "per_rule_accepted_incorrect", {})
+            self.per_rule_error_upper_bound_95: dict = parsed.get(
+                "per_rule_error_upper_bound_95", {})
         except (ValueError, AttributeError):
             self.label_source = None
+            self.per_rule_accepted_correct = {}
+            self.per_rule_accepted_incorrect = {}
+            self.per_rule_error_upper_bound_95 = {}
 
     def __repr__(self) -> str:
         return (f"Report(label_source={self.label_source!r}, total={self.total}, "
@@ -135,6 +150,7 @@ class Task:
         self.schema = schema
         self._mode: Mode = engine._policy.mode
         self._shadow_candidate: Optional[Candidate] = None
+        self._cleared = False
         _wrap(lambda: engine._native.register_task(self._scope, dict(schema)))
         if self._mode != "off":
             self.set_mode(self._mode)
@@ -161,6 +177,13 @@ class Task:
 
     @property
     def mode(self) -> Mode:
+        # Mode is owned by the Rust core; never trust a cached copy.
+        if self._cleared:
+            return "off"
+        try:
+            self._mode = _wrap(lambda: self._engine._native.mode(self._scope))
+        except ZeroCallError:
+            return "off"  # cleared/re-registered elsewhere: fail closed
         return self._mode
 
     def fit(self, examples: Iterable[Example], *,
@@ -218,7 +241,12 @@ class Task:
         return _wrap(lambda: self._engine._native.rollback(self._scope))
 
     def clear(self) -> None:
-        """Remove the task; this handle then always misses (callback once)."""
+        """Remove the task; this handle is stale afterwards and always
+        misses (callback exactly once), even if the scope is re-registered."""
+        if self._cleared:
+            return
+        self._cleared = True
+        self._mode = "off"
         _wrap(lambda: self._engine._native.clear(self._scope))
 
     def export(self, candidate: Candidate) -> str:
@@ -241,7 +269,23 @@ class Task:
         """Low-level decision: {'kind':'hit','value':{...}} or {'kind':'miss','reason':...}."""
         if not isinstance(text, str):
             raise ZeroCallError("decide expects text")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return {"kind": "miss", "reason": "invalid_utf8"}
+        if self._cleared:
+            return {"kind": "miss", "reason": "stale_task_handle"}
         return _wrap(lambda: self._engine._native.decide(self._scope, text))
+
+    def explain(self, text: str) -> dict:
+        """Privacy-safe decision explanation: finite reason code, rule
+        id/version, candidate digest, generation. No raw text."""
+        if not isinstance(text, str):
+            raise ZeroCallError("explain expects text")
+        if self._cleared:
+            return {"kind": "miss", "reason": "stale_task_handle",
+                    "reason_code": "stale_task_handle"}
+        return _wrap(lambda: self._engine._native.explain(self._scope, text))
 
     def stats(self) -> dict:
         info = _wrap(lambda: self._engine._native.stats(self._scope))
@@ -258,7 +302,11 @@ class Task:
         def wrapper(text: str) -> Any:
             if not isinstance(text, str):
                 raise ZeroCallError("v0.1 supports a single text argument")
-            mode = self._mode
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError:
+                return fn(text)  # safe miss: callback exactly once
+            mode = "off" if self._cleared else self.mode
             if mode == "serve":
                 decision = self.decide(text)
                 if decision["kind"] == "hit":

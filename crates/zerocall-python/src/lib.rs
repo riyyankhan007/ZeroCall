@@ -17,19 +17,20 @@ fn scope_from(d: &Bound<'_, PyDict>) -> PyResult<Scope> {
             .and_then(|v| v.extract::<String>().ok())
             .ok_or_else(|| PyValueError::new_err(format!("scope missing {k}")))
     };
-    let opt = |k: &str| -> String {
-        d.get_item(k)
-            .ok()
-            .flatten()
-            .and_then(|v| v.extract::<String>().ok())
-            .unwrap_or_else(|| "1".to_string())
+    let opt = |k: &str| -> PyResult<String> {
+        match d.get_item(k)? {
+            None => Ok("1".to_string()),
+            Some(v) => v
+                .extract::<String>()
+                .map_err(|_| PyValueError::new_err(format!("scope {k} must be a string"))),
+        }
     };
     Ok(Scope {
         namespace: get("namespace")?,
         name: get("name")?,
         version: get("version")?,
-        schema_version: opt("schema_version"),
-        policy_revision: opt("policy_revision"),
+        schema_version: opt("schema_version")?,
+        policy_revision: opt("policy_revision")?,
     })
 }
 
@@ -171,7 +172,7 @@ impl NativeEngine {
             .set_mode(&scope_from(scope)?, Mode::parse(mode).map_err(err)?)
             .map_err(err)
     }
-    #[pyo3(signature = (scope, examples, label_source="gold"))]
+    #[pyo3(signature = (scope, examples, label_source="teacher"))]
     fn fit<'py>(
         &self,
         py: Python<'py>,
@@ -188,9 +189,13 @@ impl NativeEngine {
         d.set_item("digest", &candidate.digest)?;
         d.set_item("rules", candidate.rules.len())?;
         d.set_item("support", candidate.support)?;
+        d.set_item(
+            "diagnostics_json",
+            serde_json::to_string(&candidate.diagnostics).unwrap_or_else(|_| "{}".into()),
+        )?;
         Ok(d)
     }
-    #[pyo3(signature = (scope, candidate_id, holdout, label_source="gold"))]
+    #[pyo3(signature = (scope, candidate_id, holdout, label_source="teacher"))]
     fn evaluate<'py>(
         &self,
         py: Python<'py>,
@@ -207,7 +212,8 @@ impl NativeEngine {
                 &examples_from(holdout, label_source)?,
             )
             .map_err(err)?;
-        let json = serde_json::to_string(&report).unwrap();
+        let json =
+            serde_json::to_string(&report).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let d = PyDict::new(py);
         d.set_item("id", &report.id)?;
         d.set_item("candidate_id", &report.candidate_id)?;
@@ -300,7 +306,8 @@ impl NativeEngine {
         scope: &Bound<'_, PyDict>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let stats = self.inner.stats(&scope_from(scope)?).map_err(err)?;
-        let json = serde_json::to_string(&stats).unwrap();
+        let json =
+            serde_json::to_string(&stats).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let d = PyDict::new(py);
         d.set_item("json", json)?;
         Ok(d)
@@ -324,6 +331,34 @@ impl NativeEngine {
         d.set_item("id", &candidate.id)?;
         d.set_item("digest", &candidate.digest)?;
         d.set_item("rules", candidate.rules.len())?;
+        d.set_item("support", candidate.support)?;
+        d.set_item(
+            "diagnostics_json",
+            serde_json::to_string(&candidate.diagnostics).unwrap_or_else(|_| "{}".into()),
+        )?;
+        Ok(d)
+    }
+    fn mode(&self, scope: &Bound<'_, PyDict>) -> PyResult<String> {
+        Ok(self
+            .inner
+            .mode(&scope_from(scope)?)
+            .map_err(err)?
+            .as_str()
+            .to_string())
+    }
+    fn explain<'py>(
+        &self,
+        py: Python<'py>,
+        scope: &Bound<'_, PyDict>,
+        input: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let e = self.inner.explain(&scope_from(scope)?, input);
+        let d = decision_to_py(py, &e.decision)?;
+        d.set_item("reason_code", e.reason.as_str())?;
+        d.set_item("rule_id", e.rule_id)?;
+        d.set_item("rule_version", e.rule_version)?;
+        d.set_item("candidate_digest", e.candidate_digest)?;
+        d.set_item("generation", e.generation)?;
         Ok(d)
     }
 }
