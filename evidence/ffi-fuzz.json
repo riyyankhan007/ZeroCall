@@ -1,0 +1,17 @@
+{
+  "kind": "ffi-fuzz",
+  "classification": "synthetic",
+  "measured_locally": true,
+  "real_provider_evidence": false,
+  "note": "Seeded malformed-input harness through the Python SDK and labelled direct-_native probes. Not coverage-guided fuzzing; cargo-fuzz/Atheris NOT_RUN (ZC-D07).",
+  "seed": 0,
+  "cases": 174,
+  "by_outcome": {
+    "miss-callback-once": 120,
+    "hit-exact-reconstruction": 16,
+    "typed-error": 37,
+    "no-gold-default": 1
+  },
+  "findings": [],
+  "result": "PASS"
+}

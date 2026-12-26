@@ -1,0 +1,15 @@
+{
+  "kind": "synthetic-rss-measurement",
+  "real_provider_evidence": false,
+  "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+  "python": "3.12.3",
+  "hits": 10000,
+  "hit_correct": 10000,
+  "hit_callback_calls": 0,
+  "misses": 1000,
+  "miss_callback_calls": 1000,
+  "rss_before_mib": null,
+  "rss_after_mib": null,
+  "peak_rss_mib": 14.12,
+  "max_rss_mib_guard": 256.0
+}
